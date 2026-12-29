@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml)
 
-**upgrade your SSH keys to the strongest type each server supports**
+**upgrade your SSH keys to the strongest type each server supports — PQ first**
 
 `ssh-upkey` upgrades your SSH key on a server to the strongest level supported
 by both the client and the server, preferring post-quantum keys first. It is not
