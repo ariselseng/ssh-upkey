@@ -1,5 +1,7 @@
 # ssh-upkey
 
+[![CI](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml)
+
 **upgrade your SSH keys to the strongest type each server supports**
 
 `ssh-upkey` upgrades your SSH key on a server to the strongest level supported
