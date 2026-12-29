@@ -110,8 +110,12 @@ or a skipped single host; `2` for invalid flags or arguments.
 1. Opens a dedicated ControlMaster with the currently working key and keeps it
    open as a lifeline until the whole upgrade is done. It authenticates in the
    foreground with `ssh -f` and then detaches the master into the background, so
-   a terminal Ctrl-C reaches only `ssh-upkey` and cleanup/rollback can still use
-   the lifeline. The key-path prompt is also canceled by Ctrl-C.
+   terminal Ctrl-C and SIGHUP (closing the terminal) reach only `ssh-upkey` and
+   cleanup/rollback can still use the lifeline. The key-path prompt is also
+   canceled by Ctrl-C or SIGHUP. The master uses `ControlPersist=60`, and a
+   lightweight keepalive session prevents that timeout from expiring while the
+   user is answering a prompt. If `ssh-upkey` is killed with `kill -9`, the
+   keepalive session closes with it and the master exits after 60 seconds.
 2. Reads `server-sig-algs`, the accepted key fingerprint, and the signing
    algorithm from `ssh -vvv`. If `server-sig-algs` is missing, levels are tried
    in order.
@@ -218,8 +222,8 @@ a `Host` or `Match` block is conditional and is not used to collect hosts for
 - Mutations are serialized with `~/.ssh/upkey/lock`. A concurrent mutating run
   is rejected instead of being allowed to overwrite config or state.
   `--dry-run` takes no lock and writes nothing locally or remotely.
-- Cleanup after an error or Ctrl-C uses a fresh timeout context and the
-  ControlMaster lifeline, not the canceled request context.
+- Cleanup after an error, Ctrl-C, or SIGHUP uses a fresh timeout context and
+  the ControlMaster lifeline, not the canceled request context.
 - Once the old key has been removed, local config is never rolled back to a key
   that is absent from the server. If remote restore fails, the new config and
   the new key stay active, and the backup is committed as `pending` so
@@ -242,9 +246,12 @@ keys removed after the upgrade are not resurrected.
 For safety it first stages both keys temporarily in `authorized_keys`, rolls
 back `~/.ssh/config`, then writes the swapped file and tests ordinary `ssh`
 again. That final test must succeed with a key fingerprint present in the
-backup; otherwise the previous config and the staged old+new file are restored
-so the current key keeps working. It restores the latest backup, not older
-history, and refuses backups with no keys or with ambiguous legacy metadata.
+backup. If any step fails, the current managed config and the exact
+pre-rollback `authorized_keys` are restored, so the current key keeps working
+and the temporarily staged old key is removed again instead of being left
+authorized. If recovery itself fails, the error says that and the old key may
+still be authorized. It restores the latest backup, not older history, and
+refuses backups with no keys or with ambiguous legacy metadata.
 
 ## Limitations and assumptions
 
@@ -346,8 +353,11 @@ Ed25519 and `rsa-sha2-512`. `test/docker/run-e2e.sh` covers, among other things:
 - `authorized_keys` options, multiple keys, and a missing trailing newline
 - a key only in `ssh-agent`, a passphrase-protected key in the agent, and an
   active user ControlMaster
-- failure injection after each step, Ctrl-C during the final test, failed
-  remote restore, partial rollback, and preserving the previous rollback target
+- failure injection after each step, Ctrl-C and SIGHUP during the final test,
+  failed remote restore, partial rollback, preserving the previous rollback
+  target, and removing a temporarily staged old key after a failed rollback
+- ControlPersist staying alive past its timeout while a prompt is open, and
+  cleaning up the detached master after `kill -9`
 - that every `~/.ssh/config` patch backs up the config first and preserves the
   user's config
 - a two-step upgrade, the 10.6 client level cap, missing `server-sig-algs`, and

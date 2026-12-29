@@ -12,7 +12,7 @@ import (
 	"github.com/ariselseng/ssh-upkey/internal/app"
 )
 
-const version = "1.0.1"
+const version = "1.0.2"
 
 func usage(fs *flag.FlagSet) {
 	out := fs.Output()
@@ -66,7 +66,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "ssh-upkey: could not determine the home directory")
 		os.Exit(2)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	a := &app.App{
 		Ex:   app.RealExecutor{},

@@ -47,6 +47,8 @@ type Executor interface {
 	// still inherited so ssh-keygen can prompt via /dev/tty).
 	RunInteractive(ctx context.Context, capture bool, name string, args ...string) Result
 	Start(ctx context.Context, stdoutPath, stderrPath, name string, args ...string) (Process, error)
+	// StartWithStdin is like Start, with stdin connected to the given reader.
+	StartWithStdin(ctx context.Context, stdin io.Reader, stdoutPath, stderrPath, name string, args ...string) (Process, error)
 }
 
 type limitBuffer struct {
@@ -144,6 +146,11 @@ func (p realProcess) Kill() error {
 
 // Start launches a background process with stdout/stderr redirected to files.
 func (RealExecutor) Start(ctx context.Context, stdoutPath, stderrPath, name string, args ...string) (Process, error) {
+	return RealExecutor{}.StartWithStdin(ctx, nil, stdoutPath, stderrPath, name, args...)
+}
+
+// StartWithStdin launches a background process with stdin connected to stdin.
+func (RealExecutor) StartWithStdin(ctx context.Context, stdin io.Reader, stdoutPath, stderrPath, name string, args ...string) (Process, error) {
 	outF, err := os.OpenFile(stdoutPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
@@ -154,6 +161,9 @@ func (RealExecutor) Start(ctx context.Context, stdoutPath, stderrPath, name stri
 		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	cmd.Stdout = outF
 	cmd.Stderr = errF
 	if err := cmd.Start(); err != nil {

@@ -252,21 +252,25 @@ func (t *rollbackTxn) run() error {
 	stagedData := ensureKeyLinePresent(currentData, oldEntry.Blob, t.oldLine)
 
 	if err := t.writeAndVerify(t.ctx, stagedData, !bytes.Equal(stagedData, currentData)); err != nil {
-		return fmt.Errorf("could not stage both keys in authorized_keys: %w", err)
+		if rerr := t.restorePreRollbackKeys(currentData); rerr != nil {
+			return fmt.Errorf("could not stage both keys (%v); restoring pre-rollback authorized_keys failed (the old key may still be authorized): %v", err, rerr)
+		}
+		return fmt.Errorf("could not stage both keys in authorized_keys (%w); restored pre-rollback authorized_keys", err)
 	}
 	if err := t.switchLocalConfig(); err != nil {
-		return err
+		// Config was not changed; remove the temporarily staged old key again.
+		if rerr := t.restorePreRollbackKeys(currentData); rerr != nil {
+			return fmt.Errorf("%v; restoring pre-rollback authorized_keys failed (the old key may still be authorized): %v", err, rerr)
+		}
+		return fmt.Errorf("%v; restored pre-rollback authorized_keys", err)
 	}
 	if err := t.writeAndVerify(t.ctx, finalData, true); err != nil {
-		// Keep a working key/config pair: restore the current config while the
-		// staged old+new file is still on the server (or was left untouched by
-		// the failed atomic write).
-		if rerr := restoreSnapshot(t.cfgSnap); rerr != nil {
-			return fmt.Errorf("writing rollback authorized_keys failed (%v) and restoring current config also failed (%v)", err, rerr)
+		if rerr := t.restoreBeforeRollback(currentData, stagedData); rerr != nil {
+			return fmt.Errorf("writing rollback authorized_keys failed (%v); recovery failed: %v", err, rerr)
 		}
-		return fmt.Errorf("writing rollback authorized_keys failed (%w); restored current config and kept both keys staged", err)
+		return fmt.Errorf("writing rollback authorized_keys failed (%w); restored current config and pre-rollback authorized_keys", err)
 	}
-	if err := t.verifyFinal(backupFPs, stagedData); err != nil {
+	if err := t.verifyFinal(backupFPs, currentData, stagedData); err != nil {
 		return err
 	}
 	return t.commitStateAndReport()
@@ -298,7 +302,7 @@ func (t *rollbackTxn) switchLocalConfig() error {
 	}
 	t.cfgSnap = snap
 	if err := rollbackLocalConfigBlock(t.p, t.host, t.prevBlock); err != nil {
-		return fmt.Errorf("could not roll back local config (%v); both keys are temporarily in authorized_keys, so the current key still works", err)
+		return fmt.Errorf("could not roll back local config (%v); current config still active", err)
 	}
 	return nil
 }
@@ -310,29 +314,48 @@ func rollbackTestReason(res normalTestResult, backupFPs map[string]bool) string 
 	return "regular ssh used key " + sanitize(res.Fingerprint) + " which is not in the backup"
 }
 
+// restorePreRollbackKeys removes any temporarily staged old key by restoring
+// the authorized_keys content exactly as it was before rollback started.
+func (t *rollbackTxn) restorePreRollbackKeys(beforeData []byte) error {
+	rctx, cancel := cleanupContext(t.ctx)
+	defer cancel()
+	return t.writeAndVerify(rctx, beforeData, true)
+}
+
+// restoreBeforeRollback restores the current managed config and the
+// pre-rollback authorized_keys without leaving the temporarily reintroduced old
+// key authorized. It first makes sure both keys are staged so the config switch
+// always has a matching key even if the failed write already removed the new
+// key. Only after the current config is restored does it write the exact
+// pre-rollback file, removing the old key again.
+func (t *rollbackTxn) restoreBeforeRollback(beforeData, stagedData []byte) error {
+	rctx, cancel := cleanupContext(t.ctx)
+	defer cancel()
+	if err := t.writeAndVerify(rctx, stagedData, true); err != nil {
+		return fmt.Errorf("staging old+new keys for recovery failed (the old key may still be authorized): %w", err)
+	}
+	if err := restoreSnapshot(t.cfgSnap); err != nil {
+		return fmt.Errorf("restoring current config failed (%v); old and new keys remain staged (the old key may still be authorized)", err)
+	}
+	if err := t.writeAndVerify(rctx, beforeData, true); err != nil {
+		return fmt.Errorf("current config restored, but removing the temporary old key failed (the old key may still be authorized): %w", err)
+	}
+	return nil
+}
+
 // verifyFinal tests again after the exact rollback target has been written. On
-// failure it restores the staged both-keys file and the current (new) config.
-func (t *rollbackTxn) verifyFinal(backupFPs map[string]bool, stagedData []byte) error {
+// failure it restores the current (new) config and the pre-rollback
+// authorized_keys, so the old key is not left authorized.
+func (t *rollbackTxn) verifyFinal(backupFPs map[string]bool, beforeData, stagedData []byte) error {
 	res := t.a.normalTest(t.ctx, t.host)
 	if res.OK && backupFPs[res.Fingerprint] {
 		return nil
 	}
 	reason := rollbackTestReason(res, backupFPs)
-	rctx, cancel := cleanupContext(t.ctx)
-	defer cancel()
-	remErr := t.writeAndVerify(rctx, stagedData, true)
-	locErr := restoreSnapshot(t.cfgSnap)
-	if remErr != nil || locErr != nil {
-		parts := []string{}
-		if remErr != nil {
-			parts = append(parts, "restoring staged keys failed: "+sanitize(remErr.Error()))
-		}
-		if locErr != nil {
-			parts = append(parts, "restoring current config failed: "+sanitize(locErr.Error()))
-		}
-		return fmt.Errorf("final rollback test failed (%s); %s", reason, strings.Join(parts, "; "))
+	if err := t.restoreBeforeRollback(beforeData, stagedData); err != nil {
+		return fmt.Errorf("final rollback test failed (%s); %v", reason, err)
 	}
-	return fmt.Errorf("final rollback test failed (%s); restored current config and both staged keys", reason)
+	return fmt.Errorf("final rollback test failed (%s); restored current config and pre-rollback authorized_keys", reason)
 }
 
 func (t *rollbackTxn) commitStateAndReport() error {

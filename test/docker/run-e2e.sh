@@ -494,7 +494,17 @@ setup_wrappers() {
 #!/bin/bash
 REAL=/opt/ssh/10.7p1/bin/ssh
 WRAP=/home/local/wrap
-has_s=0; has_T=0; has_i=0; has_O=0; has_GQ=0; is_direct=0; is_helper=0; is_normal=0
+if [ -n "${UPKEY_CONTROL_PERSIST_SECS:-}" ]; then
+  args=()
+  for a in "$@"; do
+    if [ "$a" = "ControlPersist=60" ]; then
+      a="ControlPersist=$UPKEY_CONTROL_PERSIST_SECS"
+    fi
+    args+=("$a")
+  done
+  set -- "${args[@]}"
+fi
+has_s=0; has_T=0; has_i=0; has_O=0; has_GQ=0; is_direct=0; is_helper=0; is_normal=0; is_keepalive=0
 for a in "$@"; do
   case "$a" in
     -S) has_s=1 ;;
@@ -502,10 +512,11 @@ for a in "$@"; do
     -i) has_i=1 ;;
     -O) has_O=1 ;;
     -G|-Q) has_GQ=1 ;;
+    LogLevel=ERROR) is_keepalive=1 ;;
   esac
 done
 case " $* " in *" PubkeyAcceptedAlgorithms="*) is_direct=1 ;; esac
-if [ "$has_s" = 1 ] && [ "$has_T" = 1 ] && [ "$has_i" = 0 ]; then is_helper=1; fi
+if [ "$has_s" = 1 ] && [ "$has_T" = 1 ] && [ "$has_i" = 0 ] && [ "$is_keepalive" = 0 ]; then is_helper=1; fi
 if [ "$has_T" = 1 ] && [ "$has_i" = 0 ] && [ "$has_s" = 0 ] && [ "$has_O" = 0 ] && [ "$has_GQ" = 0 ]; then is_normal=1; fi
 next_count() {
   local f="$WRAP/$1.count" n
@@ -550,6 +561,16 @@ if [ "$is_normal" = 1 ] && [ -n "${UPKEY_INTERRUPT_GROUP_NTH:-}" ]; then
     kill -INT -"$PPID" 2>/dev/null || kill -INT "$PPID" 2>/dev/null || true
     sleep 0.5
     echo "simulated process-group interrupt" >&2
+    exit 255
+  fi
+fi
+if [ "$is_normal" = 1 ] && [ -n "${UPKEY_HUP_GROUP_NTH:-}" ]; then
+  n=$(next_count normalhup)
+  if [ "$n" = "$UPKEY_HUP_GROUP_NTH" ]; then
+    trap '' HUP
+    kill -HUP -"$PPID" 2>/dev/null || kill -HUP "$PPID" 2>/dev/null || true
+    sleep 0.5
+    echo "simulated hangup" >&2
     exit 255
   fi
 fi
@@ -766,13 +787,14 @@ test_failures() {
   cp /home/remote2/.ssh/authorized_keys /test/m1.original
   out=$(tool h-102)
   assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "M1 upgrade output"
+  cp /home/remote2/.ssh/authorized_keys /test/m1.upgraded
   chmod 500 /home/local/.ssh/upkey/backups
   set +e; out=$(tool --rollback h-102 2>&1); rc=$?; set -e
   chmod 700 /home/local/.ssh/upkey/backups
   [ "$rc" != 0 ] || fail "M1 rollback with unwritable backup dir should fail"
   config_has_managed_key "/home/local/.ssh/id_ecdsa" || fail "M1 rollback failure reverted local config"
-  auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub || fail "M1 new key missing after failed rollback"
-  auth_has_old_n 2 || fail "M1 old key was not staged before local rollback attempt"
+  cmp -s /test/m1.upgraded /home/remote2/.ssh/authorized_keys || fail "M1 failed rollback did not restore pre-rollback authorized_keys"
+  auth_has_old_n 2 && fail "M1 failed rollback left the old key authorized"
   local_ssh h-102 true || fail "M1 new key/config stopped working after failed rollback"
   out=$(tool --rollback h-102)
   assert_contains "$out" "restored backup" "M1 retry rollback output"
@@ -969,6 +991,7 @@ EOF
   cp /home/local/.ssh/config /test/config.base
   local out rc
   out=$(tool h-102); assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "upgrade before missing-old rollback"
+  cp /home/remote2/.ssh/authorized_keys /test/rollback.pre
   mkdir -p /test/saved-old
   mv /home/local/.ssh/id_ed25519 /test/saved-old/id_ed25519
   mv /home/local/.ssh/id_ed25519.pub /test/saved-old/id_ed25519.pub
@@ -977,7 +1000,8 @@ EOF
   assert_contains "$out" "rollback test failed" "rollback post-write test failure"
   config_has_managed_key "/home/local/.ssh/id_ecdsa" || fail "failed rollback did not restore current managed config"
   auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub || fail "failed rollback lost new key"
-  file_has_pub /home/remote2/.ssh/authorized_keys /test/saved-old/id_ed25519.pub || fail "failed rollback did not stage old key"
+  cmp -s /test/rollback.pre /home/remote2/.ssh/authorized_keys || fail "failed rollback did not restore pre-rollback authorized_keys"
+  file_has_pub /home/remote2/.ssh/authorized_keys /test/saved-old/id_ed25519.pub && fail "failed rollback left the old key authorized"
   local_ssh h-102 true || fail "current key stopped working after refused rollback"
   mv /test/saved-old/id_ed25519 /home/local/.ssh/id_ed25519
   mv /test/saved-old/id_ed25519.pub /home/local/.ssh/id_ed25519.pub
@@ -1061,6 +1085,100 @@ test_ctrl_c_process_group() {
   local_ssh h-102 true || fail "process-group Ctrl-C: old key broken"
 }
 
+test_sighup_process_group() {
+  log "SIGHUP sent to the whole foreground process group cleans up and removes the master"
+  reset_all; reset_wrap
+  cp /home/remote2/.ssh/authorized_keys /test/hup.orig
+  local uid gid out rc
+  uid=$(id -u local); gid=$(id -g local)
+  set +e
+  out=$(blanks | UPKEY_HUP_GROUP_NTH=2 setsid setpriv --reuid="$uid" --regid="$gid" --init-groups \
+    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" "$BIN" h-102 2>&1)
+  rc=$?; set -e
+  [ "$rc" != 0 ] || fail "SIGHUP should fail the run"
+  cmp -s /test/hup.orig /home/remote2/.ssh/authorized_keys || fail "SIGHUP: backup was not restored"
+  assert_config_is_base "SIGHUP"
+  local_ssh h-102 true || fail "SIGHUP: old key broken after cleanup"
+  local gone=0 i
+  for i in $(seq 1 50); do
+    if ! pgrep -f 'ssh-upkey-ctl-' >/dev/null 2>&1; then gone=1; break; fi
+    sleep 0.1
+  done
+  [ "$gone" = 1 ] || fail "SIGHUP: ControlMaster/keepalive still running after cleanup"
+}
+
+test_control_persist_prompt() {
+  log "ControlPersist timer does not expire while waiting at the key-path prompt"
+  reset_all; reset_wrap
+  local fifo=/test/prompt.fifo out=/test/prompt.out
+  rm -f "$fifo" "$out"
+  mkfifo "$fifo"
+  chmod 666 "$fifo"
+  exec 9<>"$fifo"
+  local uid gid
+  uid=$(id -u local); gid=$(id -g local)
+  setpriv --reuid="$uid" --regid="$gid" --init-groups \
+    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" UPKEY_CONTROL_PERSIST_SECS=2 \
+    "$BIN" h-102 <&9 >"$out" 2>&1 &
+  local pid=$! i
+  for i in $(seq 1 100); do
+    grep -q 'Key path for' "$out" 2>/dev/null && break
+    sleep 0.1
+  done
+  grep -q 'Key path for' "$out" 2>/dev/null || { cat "$out" >&2; exec 9>&-; fail "key path prompt did not appear"; }
+  sleep 4
+  { printf '\n'; blanks; } >&9
+  local rc=0
+  wait "$pid" || rc=$?
+  exec 9>&-
+  [ "$rc" = 0 ] || { cat "$out" >&2; fail "upgrade failed after waiting longer than ControlPersist at prompt"; }
+  grep -q 'h-102: ed25519 -> ecdsa-p384' "$out" || fail "unexpected prompt upgrade output"
+  auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub || fail "key missing after long prompt"
+  local_ssh h-102 true || fail "ssh after long prompt upgrade failed"
+}
+
+test_control_persist_kill9() {
+  log "kill -9 leaves no lingering master once ControlPersist expires"
+  reset_all; reset_wrap
+  cp /home/local/.ssh/config /test/kill9.base
+  cp /home/remote2/.ssh/authorized_keys /test/kill9.orig
+  local fifo=/test/kill9.fifo out=/test/kill9.out
+  rm -f "$fifo" "$out"
+  mkfifo "$fifo"
+  chmod 666 "$fifo"
+  exec 9<>"$fifo"
+  local uid gid
+  uid=$(id -u local); gid=$(id -g local)
+  setpriv --reuid="$uid" --regid="$gid" --init-groups \
+    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" UPKEY_CONTROL_PERSIST_SECS=2 \
+    "$BIN" h-102 <&9 >"$out" 2>&1 &
+  local pid=$! i
+  for i in $(seq 1 100); do
+    grep -q 'Key path for' "$out" 2>/dev/null && break
+    sleep 0.1
+  done
+  grep -q 'Key path for' "$out" 2>/dev/null || { cat "$out" >&2; exec 9>&-; fail "key path prompt did not appear"; }
+  local pids
+  pids=$(pgrep -f 'ssh-upkey-ctl-' || true)
+  [ -n "$pids" ] || fail "no ControlMaster/keepalive processes found at prompt"
+  kill -9 "$pid"
+  wait "$pid" 2>/dev/null || true
+  exec 9>&-
+  local gone=0 p
+  for i in $(seq 1 100); do
+    gone=1
+    for p in $pids; do
+      if kill -0 "$p" 2>/dev/null; then gone=0; break; fi
+    done
+    [ "$gone" = 1 ] && break
+    sleep 0.1
+  done
+  [ "$gone" = 1 ] || { pgrep -af 'ssh-upkey-ctl-' >&2 || true; fail "ControlMaster/keepalive survived kill -9 past ControlPersist"; }
+  cmp -s /test/kill9.base /home/local/.ssh/config || fail "kill -9 before mutation changed config"
+  cmp -s /test/kill9.orig /home/remote2/.ssh/authorized_keys || fail "kill -9 before mutation changed authorized_keys"
+  local_ssh h-102 true || fail "old key broken after kill -9 cleanup"
+}
+
 test_rsa_level() {
   log "RSA 4096 with rsa-sha2-512"
   reset_all
@@ -1114,6 +1232,9 @@ test_rollback_preserves_later_changes
 test_default_name_collision
 test_all_after_managed_block
 test_ctrl_c_process_group
+test_sighup_process_group
+test_control_persist_prompt
+test_control_persist_kill9
 test_editable_key_path
 test_original_key_pattern
 log "ALL E2E TESTS PASSED"

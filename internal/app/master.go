@@ -13,21 +13,25 @@ import (
 )
 
 const (
-	sshBinary   = "ssh"
-	keygenBin   = "ssh-keygen"
-	sshAddBin   = "ssh-add"
-	dialTimeout = 30 * time.Second
+	sshBinary             = "ssh"
+	keygenBin             = "ssh-keygen"
+	sshAddBin             = "ssh-add"
+	dialTimeout           = 30 * time.Second
+	controlPersistSeconds = 60
 )
 
 // master is the ControlMaster lifeline opened with the currently working key.
 type master struct {
-	host    string
-	dir     string
-	socket  string
-	logPath string
-	info    sshutil.ServerInfo
-	ex      Executor
-	closed  bool
+	host          string
+	dir           string
+	socket        string
+	logPath       string
+	info          sshutil.ServerInfo
+	ex            Executor
+	keepaliveIn   *os.File
+	keepaliveProc Process
+	keepaliveDone chan struct{}
+	closed        bool
 }
 
 func readLimitedFile(path string, max int64) ([]byte, error) {
@@ -72,7 +76,7 @@ func openMaster(ctx context.Context, ex Executor, host string) (*master, error) 
 		"-f", "-vvv", "-M", "-N",
 		"-S", socket,
 		"-o", "ControlMaster=yes",
-		"-o", "ControlPersist=no",
+		"-o", fmt.Sprintf("ControlPersist=%d", controlPersistSeconds),
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", "UpdateHostKeys=no",
 		"-o", "FingerprintHash=sha256",
@@ -142,8 +146,76 @@ func openMaster(ctx context.Context, ex Executor, host string) (*master, error) 
 				m.cleanup()
 				return nil, errors.New("could not identify which key the server accepted")
 			}
+			// ControlPersist starts counting when no server channel is open.
+			// Keep one lightweight session channel open for as long as this
+			// process lives, so the timeout cannot expire while the user is
+			// answering a prompt, and still fires after a kill -9.
+			if err := m.startKeepalive(ctx); err != nil {
+				m.requestExit()
+				m.cleanup()
+				return nil, fmt.Errorf("could not start ControlMaster keepalive: %w", err)
+			}
 			return m, nil
 		}
+	}
+}
+
+func (m *master) startKeepalive(ctx context.Context) error {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	args := []string{
+		"-T",
+		"-S", m.socket,
+		"-o", "ControlMaster=no",
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UpdateHostKeys=no",
+		"-o", "ProxyCommand=false",
+		"-o", "ConnectTimeout=15",
+		"-o", "LogLevel=ERROR",
+		m.host,
+		"cat",
+	}
+	proc, err := m.ex.StartWithStdin(
+		context.WithoutCancel(ctx), pr,
+		filepath.Join(m.dir, "keepalive.out"),
+		filepath.Join(m.dir, "keepalive.log"),
+		sshBinary, args...,
+	)
+	_ = pr.Close()
+	if err != nil {
+		_ = pw.Close()
+		return err
+	}
+	m.keepaliveIn = pw
+	m.keepaliveProc = proc
+	m.keepaliveDone = make(chan struct{})
+	done := m.keepaliveDone
+	go func() {
+		_ = proc.Wait()
+		close(done)
+	}()
+	return nil
+}
+
+func (m *master) stopKeepalive() {
+	if m.keepaliveIn != nil {
+		_ = m.keepaliveIn.Close()
+		m.keepaliveIn = nil
+	}
+	if m.keepaliveProc != nil && m.keepaliveDone != nil {
+		select {
+		case <-m.keepaliveDone:
+		case <-time.After(500 * time.Millisecond):
+			_ = m.keepaliveProc.Kill()
+			select {
+			case <-m.keepaliveDone:
+			case <-time.After(time.Second):
+			}
+		}
+		m.keepaliveProc = nil
 	}
 }
 
@@ -169,6 +241,7 @@ func (m *master) requestExit() {
 }
 
 func (m *master) cleanup() {
+	m.stopKeepalive()
 	if !m.closed {
 		m.closed = true
 		_ = os.RemoveAll(m.dir)

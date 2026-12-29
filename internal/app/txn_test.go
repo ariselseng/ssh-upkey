@@ -183,6 +183,11 @@ func (f *fakeExecutor) Start(ctx context.Context, stdoutPath, stderrPath, name s
 	return nil, fmt.Errorf("unexpected Start: %s %s", name, strings.Join(args, " "))
 }
 
+func (f *fakeExecutor) StartWithStdin(ctx context.Context, stdin io.Reader, stdoutPath, stderrPath, name string, args ...string) (Process, error) {
+	_ = stdin
+	return f.Start(ctx, stdoutPath, stderrPath, name, args...)
+}
+
 // --- fixture ----------------------------------------------------------------
 
 type txnFixture struct {
@@ -745,12 +750,12 @@ func TestRollbackTxnLocalConfigFailureKeepsNewKeyUsable(t *testing.T) {
 	if !bytes.Equal(upgradedConfig, fx.file(fx.p.config)) {
 		t.Fatal("failed rollback changed local config")
 	}
-	staged := fx.remote.files[fx.authPath]
-	if !bytes.Contains(staged, fx.pubByAlg["ecdsa-sha2-nistp384"]) || !bytes.Contains(staged, fx.oldPubLine) {
-		t.Fatalf("rollback did not stage both keys:\n%s", staged)
+	afterFail := fx.remote.files[fx.authPath]
+	if !bytes.Equal(afterFail, upgradedAuth) {
+		t.Fatalf("failed rollback must restore pre-rollback authorized_keys, got:\n%s", afterFail)
 	}
-	if !bytes.Contains(upgradedAuth, fx.pubByAlg["ecdsa-sha2-nistp384"]) {
-		t.Fatal("test fixture error: upgraded auth lost new key")
+	if bytes.Contains(afterFail, fx.oldPubLine) {
+		t.Fatal("failed rollback left the old key authorized")
 	}
 
 	// Fix the directory and retry: exact backup and base config are restored.
@@ -867,9 +872,9 @@ func TestRollbackRejectsKeyNotInBackup(t *testing.T) {
 	if !strings.Contains(cfg, "IdentityFile "+fx.pathByAlg["ecdsa-sha2-nistp384"]) {
 		t.Fatalf("failed rollback did not restore the current managed config:\n%s", cfg)
 	}
-	staged := fx.remote.files[fx.authPath]
-	if !bytes.Contains(staged, fx.pubByAlg["ecdsa-sha2-nistp384"]) || !bytes.Contains(staged, fx.oldPubLine) {
-		t.Fatalf("remote should keep both old and new keys staged:\n%s", staged)
+	afterFail := fx.remote.files[fx.authPath]
+	if !bytes.Contains(afterFail, fx.pubByAlg["ecdsa-sha2-nistp384"]) || bytes.Contains(afterFail, fx.oldPubLine) {
+		t.Fatalf("failed rollback must restore pre-rollback keys without the old key:\n%s", afterFail)
 	}
 	// Retrying with the old key available locally completes the rollback and
 	// leaves no duplicate old key lines.
@@ -917,6 +922,36 @@ func TestRollbackPreservesLaterAuthorizedKeysChanges(t *testing.T) {
 		t.Fatalf("rollback resurrected a key removed after the upgrade:\n%s", auth)
 	}
 	fx.assertConfigBase()
+}
+
+func TestRollbackFinalWriteFailureRestoresPreRollbackState(t *testing.T) {
+	fx := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx.run(Options{Host: "h"}); code != 0 {
+		t.Fatalf("upgrade code=%d err=%q", code, fx.errb.String())
+	}
+	upgradedAuth := append([]byte(nil), fx.remote.files[fx.authPath]...)
+	upgradedConfig := append([]byte(nil), fx.file(fx.p.config)...)
+	// Fail only the final rollback write (the file equal to the old backup).
+	fx.remote.writeHook = func(ctx context.Context, path string, data []byte) error {
+		_ = ctx
+		_ = path
+		if bytes.Equal(data, fx.origAuth) {
+			return errors.New("simulated final rollback write failure")
+		}
+		return nil
+	}
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ssh-ed25519") }
+	if code := fx.run(Options{Host: "h", Rollback: true}); code != 1 {
+		t.Fatalf("rollback code=%d want 1; out=%q err=%q", code, fx.out.String(), fx.errb.String())
+	}
+	if !bytes.Equal(upgradedConfig, fx.file(fx.p.config)) {
+		t.Fatalf("failed rollback did not restore current config:\n%s", fx.file(fx.p.config))
+	}
+	afterFail := fx.remote.files[fx.authPath]
+	if !bytes.Equal(upgradedAuth, afterFail) || bytes.Contains(afterFail, fx.oldPubLine) {
+		t.Fatalf("failed rollback must restore pre-rollback keys without the old key:\n%s", afterFail)
+	}
 }
 
 func TestPromptKeyPathIsCancelable(t *testing.T) {
