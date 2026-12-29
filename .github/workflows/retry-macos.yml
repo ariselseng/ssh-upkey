@@ -1,0 +1,70 @@
+name: Retry macOS runner
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI run ID to check (optional, for testing)
+        required: false
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'failure' &&
+       github.event.workflow_run.run_attempt < 3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for macOS runner acquisition failure
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs_json=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100")
+          bad=$(printf '%s' "$jobs_json" | jq -r '
+            .jobs[]
+            | select(.conclusion != "success" and .conclusion != "skipped")
+            | [.id, .name, .conclusion, (.steps | length)]
+            | @tsv
+          ')
+          if [ -z "$bad" ]; then
+            echo "No failed jobs in run $RUN_ID"
+            exit 0
+          fi
+          while IFS=$'\t' read -r jid name conclusion steps; do
+            case "$name" in
+              "test (macos"*) ;;
+              *) echo "Not only the macOS test job failed: $name"; exit 0 ;;
+            esac
+            if [ "$conclusion" != "cancelled" ] || [ "$steps" != "0" ]; then
+              echo "$name was not a pre-start runner cancellation ($conclusion, steps=$steps)"
+              exit 0
+            fi
+            annotations=$(gh api "repos/$REPO/check-runs/$jid/annotations")
+            if ! printf '%s' "$annotations" | jq -e '
+              any(.[]; (.message // "") | contains("was not acquired by Runner"))
+            ' >/dev/null; then
+              echo "$name has no hosted-runner acquisition failure annotation"
+              exit 0
+            fi
+          done <<< "$bad"
+          echo "eligible=1" >> "$GITHUB_OUTPUT"
+
+      - name: Rerun failed macOS acquisition job
+        if: steps.check.outputs.eligible == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: gh run rerun "$RUN_ID" --failed --repo "$REPO"
