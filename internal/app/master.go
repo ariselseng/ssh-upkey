@@ -25,8 +25,6 @@ type master struct {
 	dir     string
 	socket  string
 	logPath string
-	proc    Process
-	done    chan struct{}
 	info    sshutil.ServerInfo
 	ex      Executor
 	closed  bool
@@ -66,7 +64,12 @@ func openMaster(ctx context.Context, ex Executor, host string) (*master, error) 
 	logPath := filepath.Join(dir, "log")
 	outPath := filepath.Join(dir, "out")
 	args := []string{
-		"-vvv", "-M", "-N",
+		// -f authenticates in the foreground (so a current-key passphrase can
+		// be prompted) and then daemonizes the ControlMaster. The detached
+		// master is no longer in the terminal's foreground process group, so
+		// Ctrl-C reaches only ssh-upkey and its cleanup can still use the
+		// lifeline through -O check / -S.
+		"-f", "-vvv", "-M", "-N",
 		"-S", socket,
 		"-o", "ControlMaster=yes",
 		"-o", "ControlPersist=no",
@@ -78,61 +81,64 @@ func openMaster(ctx context.Context, ex Executor, host string) (*master, error) 
 		"-o", "ServerAliveCountMax=3",
 		host,
 	}
-	// The master is the lifeline and must survive cancellation of the main
-	// request context so cleanup/rollback can still run after Ctrl-C. Its
-	// lifetime is managed explicitly by abort/Close.
 	proc, err := ex.Start(context.WithoutCancel(ctx), outPath, logPath, sshBinary, args...)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	m := &master{
-		host: host, dir: dir, socket: socket, logPath: logPath,
-		proc: proc, done: make(chan struct{}), ex: ex,
-	}
-	go func() {
-		_ = proc.Wait()
-		close(m.done)
-	}()
+	m := &master{host: host, dir: dir, socket: socket, logPath: logPath, ex: ex}
 
-	deadline := time.NewTimer(dialTimeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(200 * time.Millisecond)
+	// With -f the foreground ssh process exits after successful
+	// authentication/fork; it does not represent the lifetime of the
+	// background master.
+	startDone := make(chan error, 1)
+	go func() { startDone <- proc.Wait() }()
+	startTimer := time.NewTimer(dialTimeout)
+	defer startTimer.Stop()
+	select {
+	case <-ctx.Done():
+		_ = proc.Kill()
+		<-startDone
+		m.cleanup()
+		return nil, ctx.Err()
+	case <-startTimer.C:
+		_ = proc.Kill()
+		<-startDone
+		reason := m.failureReason()
+		m.cleanup()
+		return nil, fmt.Errorf("timed out while opening ControlMaster: %s", reason)
+	case err := <-startDone:
+		if err != nil {
+			reason := m.failureReason()
+			m.cleanup()
+			return nil, errors.New(reason)
+		}
+	}
+
+	// Parent exited 0: wait briefly for the daemonized master socket.
+	readyTimer := time.NewTimer(10 * time.Second)
+	defer readyTimer.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			m.abort()
+			m.requestExit()
 			m.cleanup()
 			return nil, ctx.Err()
-		case <-m.done:
-			reason := m.failureReason()
-			m.cleanup()
-			return nil, errors.New(reason)
-		case <-deadline.C:
-			m.abort()
+		case <-readyTimer.C:
+			m.requestExit()
 			reason := m.failureReason()
 			m.cleanup()
 			return nil, fmt.Errorf("timed out while opening ControlMaster: %s", reason)
 		case <-ticker.C:
-			chkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			res := ex.Run(chkCtx, nil, sshBinary, "-S", socket, "-O", "check", host)
-			cancel()
-			if !res.OK() {
+			if !m.socketAlive(ctx) {
 				continue
-			}
-			// Make sure the process didn't die in the same instant.
-			select {
-			case <-m.done:
-				reason := m.failureReason()
-				m.cleanup()
-				return nil, errors.New(reason)
-			default:
 			}
 			logData, _ := readLimitedFile(logPath, 4<<20)
 			m.info = sshutil.ParseDebugLog(logData)
 			if m.info.Fingerprint == "" {
-				m.abort()
+				m.requestExit()
 				m.cleanup()
 				return nil, errors.New("could not identify which key the server accepted")
 			}
@@ -149,16 +155,17 @@ func (m *master) failureReason() string {
 	return sshutil.ShortError(data)
 }
 
-func (m *master) abort() {
-	select {
-	case <-m.done:
-	default:
-		_ = m.proc.Kill()
-		select {
-		case <-m.done:
-		case <-time.After(2 * time.Second):
-		}
-	}
+func (m *master) socketAlive(ctx context.Context) bool {
+	chkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	res := m.ex.Run(chkCtx, nil, sshBinary, "-S", m.socket, "-O", "check", m.host)
+	return res.OK()
+}
+
+func (m *master) requestExit() {
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = m.ex.Run(cctx, nil, sshBinary, "-S", m.socket, "-O", "exit", m.host)
 }
 
 func (m *master) cleanup() {
@@ -168,22 +175,18 @@ func (m *master) cleanup() {
 	}
 }
 
-// Close ends the master and removes its temporary directory.
+// Close stops the daemonized ControlMaster and removes its temporary directory.
 func (m *master) Close() {
 	if m.closed {
 		return
 	}
-	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = m.ex.Run(cctx, nil, sshBinary, "-S", m.socket, "-O", "exit", m.host)
-	cancel()
-	select {
-	case <-m.done:
-	case <-time.After(3 * time.Second):
-		_ = m.proc.Kill()
-		select {
-		case <-m.done:
-		case <-time.After(2 * time.Second):
+	m.requestExit()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !m.socketAlive(context.Background()) {
+			break
 		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	m.cleanup()
 }

@@ -229,3 +229,17 @@ func IsDefaultKeyFileBase(base string) bool {
 		return false
 	}
 }
+
+// AlternateDefaultFileBase returns a collision-friendly standard-style name
+// when the primary default file name is occupied by an incompatible key (for
+// example id_ecdsa holding a P-256 key when proposing P-384).
+func AlternateDefaultFileBase(t Target) string {
+	switch t.KeyType {
+	case "ecdsa-sha2-nistp384":
+		return "id_ecdsa_p384"
+	case "ssh-rsa":
+		return "id_rsa_4096"
+	default:
+		return ""
+	}
+}

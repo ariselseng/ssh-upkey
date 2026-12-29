@@ -139,3 +139,17 @@ func TestDefaultKeyFileBase(t *testing.T) {
 		}
 	}
 }
+
+func TestAlternateDefaultFileBase(t *testing.T) {
+	if got := AlternateDefaultFileBase(targets[2]); got != "id_ecdsa_p384" {
+		t.Errorf("alternate P-384=%q", got)
+	}
+	if got := AlternateDefaultFileBase(targets[3]); got != "id_rsa_4096" {
+		t.Errorf("alternate RSA=%q", got)
+	}
+	for _, i := range []int{0, 1} {
+		if got := AlternateDefaultFileBase(targets[i]); got != "" {
+			t.Errorf("unexpected alternate for %s: %q", targets[i].KeyType, got)
+		}
+	}
+}

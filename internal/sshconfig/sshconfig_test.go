@@ -288,3 +288,34 @@ func TestBuildBlockForUserAtHost(t *testing.T) {
 		t.Fatalf("RemoveBlock mismatch: %v %q", err, removed)
 	}
 }
+
+func TestListConcreteHostsAfterManagedBlock(t *testing.T) {
+	home := t.TempDir()
+	ssh := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(filepath.Join(ssh, "conf.d"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ssh, "conf.d", "included.conf"), []byte("Host from-include\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := "Include conf.d/included.conf\nHost direct\n"
+	// First upgrade prepends a managed block ending with Host * before the
+	// user's top-level Include.
+	withBlock, _, err := UpsertBlock([]byte(base), "direct", "/keys/direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ssh, "config"), withBlock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ListConcreteHosts(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The managed Host direct block itself is concrete and comes first, then
+	// the host from the top-level Include below it.
+	want := []string{"direct", "from-include"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hosts=%q want %q (config:\n%s)", got, want, withBlock)
+	}
+}

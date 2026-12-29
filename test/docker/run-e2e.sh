@@ -543,6 +543,16 @@ if [ "$is_normal" = 1 ] && [ -n "${UPKEY_INTERRUPT_NORMAL_NTH:-}" ]; then
     exit 255
   fi
 fi
+if [ "$is_normal" = 1 ] && [ -n "${UPKEY_INTERRUPT_GROUP_NTH:-}" ]; then
+  n=$(next_count normalgrp)
+  if [ "$n" = "$UPKEY_INTERRUPT_GROUP_NTH" ]; then
+    trap '' INT
+    kill -INT -"$PPID" 2>/dev/null || kill -INT "$PPID" 2>/dev/null || true
+    sleep 0.5
+    echo "simulated process-group interrupt" >&2
+    exit 255
+  fi
+fi
 if [ "$is_direct" = 1 ] && [ -n "${UPKEY_FAIL_DIRECT_TIMES:-}" ]; then
   n=$(next_count direct)
   if [ "$n" -le "$UPKEY_FAIL_DIRECT_TIMES" ]; then
@@ -944,6 +954,113 @@ test_user_at_host() {
   local_ssh remote2@h-102 true || fail "ssh user@host after rollback failed"
 }
 
+test_rollback_requires_key_in_backup() {
+  log "rollback refuses a key that is not present in the backup"
+  reset_all
+  # No explicit IdentityFile: after the managed block is removed, ssh falls
+  # back to default identities and would pick the new ~/.ssh/id_ecdsa.
+  cat > /home/local/.ssh/config <<'EOF'
+Host h-102
+  HostName 127.0.0.1
+  Port 2202
+  User remote2
+EOF
+  chown local:local /home/local/.ssh/config
+  cp /home/local/.ssh/config /test/config.base
+  local out rc
+  out=$(tool h-102); assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "upgrade before missing-old rollback"
+  mkdir -p /test/saved-old
+  mv /home/local/.ssh/id_ed25519 /test/saved-old/id_ed25519
+  mv /home/local/.ssh/id_ed25519.pub /test/saved-old/id_ed25519.pub
+  set +e; out=$(tool --rollback h-102 2>&1); rc=$?; set -e
+  [ "$rc" != 0 ] || fail "rollback with missing old key should fail"
+  assert_contains "$out" "rollback test failed" "rollback post-write test failure"
+  config_has_managed_key "/home/local/.ssh/id_ecdsa" || fail "failed rollback did not restore current managed config"
+  auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub || fail "failed rollback lost new key"
+  file_has_pub /home/remote2/.ssh/authorized_keys /test/saved-old/id_ed25519.pub || fail "failed rollback did not stage old key"
+  local_ssh h-102 true || fail "current key stopped working after refused rollback"
+  mv /test/saved-old/id_ed25519 /home/local/.ssh/id_ed25519
+  mv /test/saved-old/id_ed25519.pub /home/local/.ssh/id_ed25519.pub
+  chown local:local /home/local/.ssh/id_ed25519 /home/local/.ssh/id_ed25519.pub
+  chmod 600 /home/local/.ssh/id_ed25519
+  out=$(tool --rollback h-102)
+  assert_contains "$out" "restored backup" "rollback retry after restoring old key"
+  auth_has_old_n 2 || fail "rollback retry did not restore old key"
+  auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub && fail "rollback retry left new key behind"
+  assert_config_is_base "rollback retry"
+  local_ssh h-102 true || fail "old key broken after rollback retry"
+}
+
+test_rollback_preserves_later_changes() {
+  log "rollback swaps only the managed line and preserves later authorized_keys changes"
+  reset_all
+  local_keygen -q -t ed25519 -N '' -C other -f /home/local/.ssh/other
+  cat /home/local/.ssh/other.pub >> /home/remote2/.ssh/authorized_keys
+  chown remote2:remote2 /home/remote2/.ssh/authorized_keys
+  chmod 600 /home/remote2/.ssh/authorized_keys
+  local out
+  out=$(tool h-102); assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "upgrade before later changes"
+  # After the upgrade: remove the unrelated original key and add a new later key.
+  local_keygen -q -t ed25519 -N '' -C later -f /home/local/.ssh/later
+  local auth=/home/remote2/.ssh/authorized_keys
+  grep -vF "$(pub_token /home/local/.ssh/other.pub)" "$auth" > /test/auth.tmp || true
+  cat /home/local/.ssh/later.pub >> /test/auth.tmp
+  mv /test/auth.tmp "$auth"
+  chown remote2:remote2 "$auth"
+  chmod 600 "$auth"
+  out=$(tool --rollback h-102)
+  assert_contains "$out" "restored backup" "rollback with later changes"
+  grep -qF "$(pub_token /home/local/.ssh/later.pub)" "$auth" || fail "rollback deleted a key added after the upgrade"
+  grep -qF "$(pub_token /home/local/.ssh/id_ed25519.pub)" "$auth" || fail "rollback did not restore the old key"
+  grep -qF "$(pub_token /home/local/.ssh/id_ecdsa.pub)" "$auth" && fail "rollback left the new key behind"
+  grep -qF "$(pub_token /home/local/.ssh/other.pub)" "$auth" && fail "rollback resurrected a key removed after the upgrade"
+  assert_config_is_base "rollback with later changes"
+  local_ssh h-102 true || fail "ssh after rollback with later changes failed"
+}
+
+test_default_name_collision() {
+  log "default key name collision proposes id_ecdsa_p384"
+  reset_all
+  as_local ssh-keygen -q -t ecdsa -b 256 -N '' -C existing-p256 -f /home/local/.ssh/id_ecdsa
+  chown local:local /home/local/.ssh/id_ecdsa /home/local/.ssh/id_ecdsa.pub
+  cp /home/local/.ssh/id_ecdsa.pub /test/existing-id_ecdsa.pub
+  local out
+  out=$(tool h-102)
+  assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "collision upgrade output"
+  assert_file /home/local/.ssh/id_ecdsa_p384
+  assert_file /home/local/.ssh/id_ecdsa_p384.pub
+  cmp -s /test/existing-id_ecdsa.pub /home/local/.ssh/id_ecdsa.pub || fail "existing P-256 id_ecdsa was overwritten"
+  config_has_managed_key "/home/local/.ssh/id_ecdsa_p384" || fail "collision proposal not used in config"
+  auth_has_pub_n 2 /home/local/.ssh/id_ecdsa_p384.pub || fail "collision key missing on remote"
+  local_ssh h-102 true || fail "ssh after collision upgrade failed"
+}
+
+test_all_after_managed_block() {
+  log "--all still follows Include below a managed Host * block"
+  reset_all
+  tool h-old >/dev/null
+  local out
+  out=$(tool --all --dry-run)
+  assert_contains "$out" "h-102: ed25519 -> ecdsa-p384 (dry-run)" "--all lost Include hosts after managed block"
+  assert_contains "$out" "h-106: ed25519 -> mldsa44-ed25519 (dry-run)" "--all lost direct hosts after managed block"
+}
+
+test_ctrl_c_process_group() {
+  log "Ctrl-C sent to the whole foreground process group keeps the ControlMaster lifeline"
+  reset_all; reset_wrap
+  cp /home/remote2/.ssh/authorized_keys /test/groupint.orig
+  local uid gid out rc
+  uid=$(id -u local); gid=$(id -g local)
+  set +e
+  out=$(blanks | UPKEY_INTERRUPT_GROUP_NTH=2 setsid setpriv --reuid="$uid" --regid="$gid" --init-groups \
+    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" "$BIN" h-102 2>&1)
+  rc=$?; set -e
+  [ "$rc" != 0 ] || fail "process-group interrupt should fail the run"
+  cmp -s /test/groupint.orig /home/remote2/.ssh/authorized_keys || fail "process-group Ctrl-C: backup was not restored"
+  assert_config_is_base "process-group Ctrl-C"
+  local_ssh h-102 true || fail "process-group Ctrl-C: old key broken"
+}
+
 test_rsa_level() {
   log "RSA 4096 with rsa-sha2-512"
   reset_all
@@ -992,6 +1109,11 @@ test_user_at_host
 test_rsa_level
 test_old_client_fallback
 test_all_continues_after_error
+test_rollback_requires_key_in_backup
+test_rollback_preserves_later_changes
+test_default_name_collision
+test_all_after_managed_block
+test_ctrl_c_process_group
 test_editable_key_path
 test_original_key_pattern
 log "ALL E2E TESTS PASSED"

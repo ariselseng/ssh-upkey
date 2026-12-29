@@ -213,6 +213,13 @@ func (l *lister) readFile(path string, depth int) error {
 		}
 		switch strings.ToLower(kw) {
 		case "host":
+			// A bare "Host *" (including the reset line at the end of every
+			// ssh-upkey managed block) matches every host and restores
+			// top-level context, so a following Include is unconditional.
+			if len(args) == 1 && args[0] == "*" {
+				inConditional = false
+				continue
+			}
 			inConditional = true
 			for _, pat := range args {
 				if pat == "" || strings.HasPrefix(pat, "!") || strings.ContainsAny(pat, "*?[") {

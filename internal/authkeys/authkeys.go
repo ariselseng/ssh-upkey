@@ -92,6 +92,9 @@ func tokenEnd(s []byte, i int) int {
 	return i
 }
 
+// ParseLine parses one authorized_keys line without its line ending.
+func ParseLine(content []byte) (Entry, bool) { return parseEntry(content) }
+
 // ParseEntries returns all valid public-key lines in file order.
 func (f *File) ParseEntries() []Entry {
 	var out []Entry

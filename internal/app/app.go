@@ -172,7 +172,12 @@ func (a *App) Run(ctx context.Context, opts Options) int {
 			a.out("Warning: other machines using the same old key will lose access when it is removed.")
 		}
 		if !opts.DryRun {
-			if !a.confirm("Continue with all hosts? [y/N] ") {
+			ok, cerr := a.confirm(ctx, "Continue with all hosts? [y/N] ")
+			if cerr != nil {
+				a.errOut("ssh-upkey: %s", sanitize(cerr.Error()))
+				return 1
+			}
+			if !ok {
 				a.out("Cancelled.")
 				return 0
 			}
@@ -239,21 +244,20 @@ func (a *App) reportHostError(host string, err error) {
 	a.errOut("%s: error: %s", sanitize(host), sanitize(err.Error()))
 }
 
-func (a *App) confirm(prompt string) bool {
+func (a *App) confirm(ctx context.Context, prompt string) (bool, error) {
 	fmt.Fprint(a.Out, prompt)
-	if a.In == nil {
-		return false
+	line, ok, err := readInputLineCtx(ctx, a.In)
+	if err != nil {
+		return false, err
 	}
-	var line string
-	_, err := fmt.Fscanln(a.In, &line)
-	if err != nil && line == "" {
-		return false
+	if !ok {
+		return false, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes", "j", "ja":
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func containsStr(list []string, s string) bool {

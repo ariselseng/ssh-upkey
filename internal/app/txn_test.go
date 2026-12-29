@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -844,5 +845,132 @@ func TestEditableKeyPathCanBeChangedBeforeRun(t *testing.T) {
 	}
 	if _, err := os.Stat(origTarget); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("proposed path should not have been created when edited: %v", err)
+	}
+}
+
+func TestRollbackRejectsKeyNotInBackup(t *testing.T) {
+	fx := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx.run(Options{Host: "h"}); code != 0 {
+		t.Fatalf("upgrade code=%d err=%q", code, fx.errb.String())
+	}
+	// After the managed config block is removed, ordinary ssh would pick the
+	// new default id_ecdsa key. That must not count as a successful rollback.
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx.run(Options{Host: "h", Rollback: true}); code != 1 {
+		t.Fatalf("rollback code=%d want 1", code)
+	}
+	if !strings.Contains(fx.errb.String(), "not in the backup") {
+		t.Fatalf("rollback error does not mention key not in backup: %q", fx.errb.String())
+	}
+	cfg := string(fx.file(fx.p.config))
+	if !strings.Contains(cfg, "IdentityFile "+fx.pathByAlg["ecdsa-sha2-nistp384"]) {
+		t.Fatalf("failed rollback did not restore the current managed config:\n%s", cfg)
+	}
+	staged := fx.remote.files[fx.authPath]
+	if !bytes.Contains(staged, fx.pubByAlg["ecdsa-sha2-nistp384"]) || !bytes.Contains(staged, fx.oldPubLine) {
+		t.Fatalf("remote should keep both old and new keys staged:\n%s", staged)
+	}
+	// Retrying with the old key available locally completes the rollback and
+	// leaves no duplicate old key lines.
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ssh-ed25519") }
+	if code := fx.run(Options{Host: "h", Rollback: true}); code != 0 {
+		t.Fatalf("retry rollback code=%d err=%q out=%q", code, fx.errb.String(), fx.out.String())
+	}
+	auth := fx.remote.files[fx.authPath]
+	if bytes.Contains(auth, fx.pubByAlg["ecdsa-sha2-nistp384"]) || bytes.Count(auth, bytes.TrimSpace(fx.oldPubLine)) != 1 {
+		t.Fatalf("rollback retry did not produce exactly one old key:\n%s", auth)
+	}
+	if !bytes.Contains(auth, fx.otherLine) {
+		t.Fatal("rollback retry lost an unrelated key")
+	}
+	fx.assertConfigBase()
+}
+
+func TestRollbackPreservesLaterAuthorizedKeysChanges(t *testing.T) {
+	fx := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx.run(Options{Host: "h"}); code != 0 {
+		t.Fatalf("upgrade code=%d err=%q", code, fx.errb.String())
+	}
+	// Simulate later manual changes: remove the unrelated original key and add
+	// a brand-new key after the upgrade.
+	laterBlob := testBlob("ssh-ed25519", 0x77)
+	laterLine := authkeys.PublicKeyLine("ssh-ed25519", laterBlob)
+	newLine := fx.pubByAlg["ecdsa-sha2-nistp384"]
+	fx.remote.files[fx.authPath] = append(append([]byte(nil), laterLine...), newLine...)
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ssh-ed25519") }
+	if code := fx.run(Options{Host: "h", Rollback: true}); code != 0 {
+		t.Fatalf("rollback code=%d err=%q out=%q", code, fx.errb.String(), fx.out.String())
+	}
+	auth := fx.remote.files[fx.authPath]
+	if !bytes.Contains(auth, laterLine) {
+		t.Fatalf("rollback removed a key added after the upgrade:\n%s", auth)
+	}
+	if !bytes.Contains(auth, fx.oldPubLine) {
+		t.Fatalf("rollback did not restore the old key:\n%s", auth)
+	}
+	if bytes.Contains(auth, newLine) {
+		t.Fatalf("rollback left the new key behind:\n%s", auth)
+	}
+	if bytes.Contains(auth, fx.otherLine) {
+		t.Fatalf("rollback resurrected a key removed after the upgrade:\n%s", auth)
+	}
+	fx.assertConfigBase()
+}
+
+func TestPromptKeyPathIsCancelable(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+	var errb strings.Builder
+	a := &App{In: pr, Err: &errb}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	target := targetFor("ecdsa-sha2-nistp384")
+	_, err := a.promptKeyPath(ctx, target, "/tmp/proposed")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("promptKeyPath error=%v want context.Canceled", err)
+	}
+}
+
+func TestProposedKeyPathAvoidsExistingIncompatibleKeys(t *testing.T) {
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeKey := func(base, keyType string, tag byte) {
+		t.Helper()
+		p := filepath.Join(sshDir, base)
+		if err := os.WriteFile(p, []byte("dummy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pub := authkeys.PublicKeyLine(keyType, testBlob(keyType, tag))
+		if err := os.WriteFile(p+".pub", pub, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p384 := targetFor("ecdsa-sha2-nistp384")
+	rsa := targetFor("rsa-sha2-512")
+	// id_ecdsa holds a P-256 key, so P-384 must be proposed as id_ecdsa_p384.
+	writeKey("id_ecdsa", "ecdsa-sha2-nistp256", 1)
+	if got := proposedKeyPath(home, filepath.Join(sshDir, "id_ed25519"), "ssh-ed25519", p384); got != filepath.Join(sshDir, "id_ecdsa_p384") {
+		t.Fatalf("P-384 collision proposal=%q", got)
+	}
+	// If the alternate is occupied by an incompatible key too, number it.
+	writeKey("id_ecdsa_p384", "ecdsa-sha2-nistp256", 2)
+	if got := proposedKeyPath(home, filepath.Join(sshDir, "id_ed25519"), "ssh-ed25519", p384); got != filepath.Join(sshDir, "id_ecdsa_p384_2") {
+		t.Fatalf("P-384 double collision proposal=%q", got)
+	}
+	// An id_ecdsa that already contains a valid P-384 key is reusable.
+	writeKey("id_ecdsa", "ecdsa-sha2-nistp384", 3)
+	if got := proposedKeyPath(home, filepath.Join(sshDir, "id_ed25519"), "ssh-ed25519", p384); got != filepath.Join(sshDir, "id_ecdsa") {
+		t.Fatalf("valid P-384 reuse proposal=%q", got)
+	}
+	// An incompatible existing id_rsa makes the RSA level propose id_rsa_4096.
+	writeKey("id_rsa", "ssh-ed25519", 4)
+	if got := proposedKeyPath(home, filepath.Join(sshDir, "id_ecdsa"), "ecdsa-sha2-nistp384", rsa); got != filepath.Join(sshDir, "id_rsa_4096") {
+		t.Fatalf("RSA collision proposal=%q", got)
 	}
 }

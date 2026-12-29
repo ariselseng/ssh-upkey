@@ -108,8 +108,10 @@ or a skipped single host; `2` for invalid flags or arguments.
 ## What the tool does per host
 
 1. Opens a dedicated ControlMaster with the currently working key and keeps it
-   open as a lifeline until the whole upgrade is done. The master survives
-   Ctrl-C so cleanup and rollback can still run.
+   open as a lifeline until the whole upgrade is done. It authenticates in the
+   foreground with `ssh -f` and then detaches the master into the background, so
+   a terminal Ctrl-C reaches only `ssh-upkey` and cleanup/rollback can still use
+   the lifeline. The key-path prompt is also canceled by Ctrl-C.
 2. Reads `server-sig-algs`, the accepted key fingerprint, and the signing
    algorithm from `ssh -vvv`. If `server-sig-algs` is missing, levels are tried
    in order.
@@ -125,6 +127,10 @@ or a skipped single host; `2` for invalid flags or arguments.
      `~/.ssh/keys.d/laptop_server`.
    - For an agent-only key with no `IdentityFile`, the proposal is the standard
      `~/.ssh/id_<target>` path.
+   - If a proposed standard name is occupied by an incompatible key, a
+     collision-friendly name is proposed instead: `id_ecdsa_p384` when
+     `id_ecdsa` holds a P-256 key, or `id_rsa_4096` when `id_rsa` holds a
+     different RSA key. Further collisions get a numeric suffix (`_2`, ...).
    Press Enter to accept the proposal or type another path. The same derived
    key is reused for hosts whose accepted key comes from the same original
    path. If a key is missing, `ssh-keygen` runs interactively and asks for a
@@ -228,11 +234,17 @@ block, then tests with regular `ssh`. `--rollback` cannot be combined with
 `--all` or `--keep-old` and requires a working connection with the current
 configuration.
 
-Rollback first stages both keys temporarily in `authorized_keys` so that
-neither the old nor the new key is left without a matching config if a local or
-remote write fails. It then rolls back the config, tests the old key, and
-finally writes the exact backup back. It restores the latest backup, not older
-history.
+Rollback changes only the managed key line: it removes the new key line and
+restores the old line with its original options, leaving every other line
+untouched. Keys added to `authorized_keys` after the upgrade are preserved, and
+keys removed after the upgrade are not resurrected.
+
+For safety it first stages both keys temporarily in `authorized_keys`, rolls
+back `~/.ssh/config`, then writes the swapped file and tests ordinary `ssh`
+again. That final test must succeed with a key fingerprint present in the
+backup; otherwise the previous config and the staged old+new file are restored
+so the current key keeps working. It restores the latest backup, not older
+history, and refuses backups with no keys or with ambiguous legacy metadata.
 
 ## Limitations and assumptions
 

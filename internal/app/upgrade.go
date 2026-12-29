@@ -47,6 +47,8 @@ type upgradeTxn struct {
 	// Current key and selected candidates.
 	origFile   *authkeys.File
 	oldEntry   authkeys.Entry
+	oldLine    []byte
+	newBlob    []byte
 	cur        keyInfo
 	curType    string
 	curDisplay string
@@ -184,6 +186,21 @@ func (t *upgradeTxn) execute() error {
 	if err != nil {
 		return err
 	}
+	t.newBlob = append([]byte(nil), sel.key.blob...)
+	// Persist rollback key metadata while the backup is still pending, so a
+	// crash after config or authorized_keys changes can still swap exactly
+	// this old/new key pair.
+	if hs, ok := t.st.Hosts[t.host]; ok && hs.Pending != nil {
+		hs.Pending.OldLine = append([]byte(nil), t.oldLine...)
+		hs.Pending.NewBlob = append([]byte(nil), t.newBlob...)
+		t.st.Hosts[t.host] = hs
+		if err := saveState(t.p, t.st); err != nil {
+			if rb := t.rollbackAll(); rb != nil {
+				return fmt.Errorf("could not save state: %v; rollback failed: %v", err, rb)
+			}
+			return fmt.Errorf("could not save state: %w", err)
+		}
+	}
 	if err := t.patchConfigAndVerify(sel); err != nil {
 		return err
 	}
@@ -205,6 +222,7 @@ func (t *upgradeTxn) findOldAuthorizedLine() error {
 		return skipf("the current key is not present in ~/.ssh/authorized_keys (AuthorizedKeysFile/Command?)")
 	case 1:
 		t.oldEntry = entries[0]
+		t.oldLine = append([]byte(nil), t.origFile.Lines[t.oldEntry.LineIndex].Content...)
 		return nil
 	default:
 		return fmt.Errorf("the current key blob appears on %d lines in authorized_keys; cannot choose options safely", len(entries))
@@ -289,8 +307,13 @@ func (t *upgradeTxn) rollbackAll() error {
 // ensureBackup takes and verifies the remote authorized_keys backup. It is
 // recorded as pending so the previous committed rollback target stays intact
 // until this upgrade succeeds.
-func (t *upgradeTxn) ensureBackup() error {
+func (t *upgradeTxn) ensureBackup(newBlob []byte) error {
 	if t.backupReady {
+		if hs, ok := t.st.Hosts[t.host]; ok && hs.Pending != nil {
+			hs.Pending.OldLine = append([]byte(nil), t.oldLine...)
+			hs.Pending.NewBlob = append([]byte(nil), newBlob...)
+			t.st.Hosts[t.host] = hs
+		}
 		return nil
 	}
 	t.backupName = fmt.Sprintf("authorized_keys.upkey-%s-%s.bak",
@@ -310,6 +333,8 @@ func (t *upgradeTxn) ensureBackup() error {
 	hs.Pending = &pendingState{
 		Backup:          t.backupName,
 		PrevConfigBlock: append([]byte(nil), t.prevBlock...),
+		OldLine:         append([]byte(nil), t.oldLine...),
+		NewBlob:         append([]byte(nil), newBlob...),
 	}
 	t.st.Hosts[t.host] = hs
 	if err := saveState(t.p, t.st); err != nil {
@@ -325,11 +350,15 @@ func (t *upgradeTxn) commitPending() error {
 	if hs.Pending != nil {
 		hs.LastBackup = hs.Pending.Backup
 		hs.PrevConfigBlock = append([]byte(nil), hs.Pending.PrevConfigBlock...)
+		hs.OldLine = append([]byte(nil), hs.Pending.OldLine...)
+		hs.NewBlob = append([]byte(nil), hs.Pending.NewBlob...)
 		hs.Pending = nil
 		t.st.Hosts[t.host] = hs
 	} else if t.backupName != "" && hs.LastBackup == "" {
 		hs.LastBackup = t.backupName
 		hs.PrevConfigBlock = append([]byte(nil), t.prevBlock...)
+		hs.OldLine = append([]byte(nil), t.oldLine...)
+		hs.NewBlob = append([]byte(nil), t.newBlob...)
 		t.st.Hosts[t.host] = hs
 	}
 	return saveState(t.p, t.st)
@@ -363,7 +392,10 @@ func (t *upgradeTxn) selectKey() (*selectedKey, error) {
 // one should be tried, and a non-nil error for fatal problems.
 func (t *upgradeTxn) tryCandidate(target level.Target) (*selectedKey, error) {
 	proposed := proposedKeyPath(t.a.Home, t.cur.path, t.curType, target)
-	keyPath := t.a.promptKeyPath(target, proposed)
+	keyPath, perr := t.a.promptKeyPath(t.ctx, target, proposed)
+	if perr != nil {
+		return nil, perr
+	}
 	ki, err := ensureManagedKey(t.ctx, t.a.Ex, keyPath, target)
 	if err != nil {
 		if t.backupReady {
@@ -379,7 +411,7 @@ func (t *upgradeTxn) tryCandidate(target level.Target) (*selectedKey, error) {
 		t.lastDetail = "candidate key is identical to the current key"
 		return nil, nil
 	}
-	if err := t.ensureBackup(); err != nil {
+	if err := t.ensureBackup(ki.blob); err != nil {
 		return nil, err
 	}
 

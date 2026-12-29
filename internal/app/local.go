@@ -56,11 +56,15 @@ func ensureDir(path string) error {
 type pendingState struct {
 	Backup          string `json:"backup"`
 	PrevConfigBlock []byte `json:"prev_config_block,omitempty"`
+	OldLine         []byte `json:"old_line,omitempty"`
+	NewBlob         []byte `json:"new_blob,omitempty"`
 }
 
 type hostState struct {
 	LastBackup      string        `json:"last_backup,omitempty"`
 	PrevConfigBlock []byte        `json:"prev_config_block,omitempty"`
+	OldLine         []byte        `json:"old_line,omitempty"`
+	NewBlob         []byte        `json:"new_blob,omitempty"`
 	Pending         *pendingState `json:"pending,omitempty"`
 }
 

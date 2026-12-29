@@ -97,9 +97,69 @@ func derivedKeyPath(originalBase string, t level.Target) string {
 func proposedKeyPath(home, curPath, curKeyType string, t level.Target) string {
 	base := originalKeyBase(home, curPath, curKeyType)
 	if level.IsDefaultKeyFileBase(filepath.Base(base)) {
-		return filepath.Join(filepath.Dir(base), level.DefaultFileBase(t))
+		dir := filepath.Dir(base)
+		defaultPath := filepath.Join(dir, level.DefaultFileBase(t))
+		if keyPathFreeOrReusable(defaultPath, t) {
+			return defaultPath
+		}
+		primary := defaultPath
+		if alt := level.AlternateDefaultFileBase(t); alt != "" {
+			altPath := filepath.Join(dir, alt)
+			if keyPathFreeOrReusable(altPath, t) {
+				return altPath
+			}
+			primary = altPath
+		}
+		for i := 2; i < 100; i++ {
+			candidate := fmt.Sprintf("%s_%d", primary, i)
+			if keyPathFreeOrReusable(candidate, t) {
+				return candidate
+			}
+		}
+		return primary
 	}
-	return derivedKeyPath(base, t)
+	primary := derivedKeyPath(base, t)
+	if keyPathFreeOrReusable(primary, t) {
+		return primary
+	}
+	for i := 2; i < 100; i++ {
+		candidate := fmt.Sprintf("%s_%d", primary, i)
+		if keyPathFreeOrReusable(candidate, t) {
+			return candidate
+		}
+	}
+	return primary
+}
+
+// keyPathFreeOrReusable reports whether p can be used for a new target key:
+// either neither p nor p.pub exists, or both exist and already hold a valid
+// target key that can be reused.
+func keyPathFreeOrReusable(p string, t level.Target) bool {
+	_, privErr := os.Lstat(p)
+	_, pubErr := os.Lstat(p + ".pub")
+	privExists := privErr == nil
+	pubExists := pubErr == nil
+	if privErr != nil && !errors.Is(privErr, os.ErrNotExist) {
+		return false
+	}
+	if pubErr != nil && !errors.Is(pubErr, os.ErrNotExist) {
+		return false
+	}
+	if !privExists && !pubExists {
+		return true
+	}
+	if !privExists || !pubExists {
+		return false
+	}
+	fi, err := os.Stat(p)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	_, blob, err := parsePubFile(p + ".pub")
+	if err != nil {
+		return false
+	}
+	return validateManagedKey(t, blob) == nil
 }
 
 // originalKeyBase returns the stable key prefix for a host: the original
@@ -295,17 +355,41 @@ func readInputLine(r io.Reader) (string, bool) {
 	}
 }
 
+// readInputLineCtx reads one line without read-ahead but can be interrupted by
+// context cancellation (for example Ctrl-C while a prompt is waiting).
+func readInputLineCtx(ctx context.Context, r io.Reader) (string, bool, error) {
+	type lineResult struct {
+		line string
+		ok   bool
+	}
+	ch := make(chan lineResult, 1)
+	go func() {
+		line, ok := readInputLine(r)
+		ch <- lineResult{line: line, ok: ok}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	case res := <-ch:
+		return res.line, res.ok, nil
+	}
+}
+
 // promptKeyPath shows the proposed key path and lets the user accept it or
 // enter another one before any key is created or server mutation occurs.
-func (a *App) promptKeyPath(target level.Target, proposed string) string {
+func (a *App) promptKeyPath(ctx context.Context, target level.Target, proposed string) (string, error) {
 	for {
 		fmt.Fprintf(a.Err, "Key path for %s [%s] (Enter to accept, or enter another path): ", target.Display, proposed)
-		line, ok := readInputLine(a.In)
+		line, ok, err := readInputLineCtx(ctx, a.In)
+		if err != nil {
+			fmt.Fprintln(a.Err)
+			return "", err
+		}
 		if !ok || strings.TrimSpace(line) == "" {
 			if !ok {
 				fmt.Fprintln(a.Err)
 			}
-			return proposed
+			return proposed, nil
 		}
 		p := strings.TrimSpace(line)
 		p = expandHomePath(p, a.Home)
@@ -322,6 +406,6 @@ func (a *App) promptKeyPath(target level.Target, proposed string) string {
 			fmt.Fprintf(a.Err, "%s is a directory. Try again.\n", p)
 			continue
 		}
-		return p
+		return p, nil
 	}
 }

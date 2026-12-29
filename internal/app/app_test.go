@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ariselseng/ssh-upkey/internal/authkeys"
 )
 
 func TestBuildRemoteCommandQuoting(t *testing.T) {
@@ -282,18 +285,23 @@ func TestDanglingConfigSymlinkSnapshot(t *testing.T) {
 	}
 }
 
-func TestMergeAuthorized(t *testing.T) {
-	if got := string(mergeAuthorized(nil, []byte("b"))); got != "b" {
-		t.Fatalf("nil+first: %q", got)
+func TestEnsureKeyLinePresent(t *testing.T) {
+	blob := testBlob("ssh-ed25519", 9)
+	line := []byte("no-pty " + strings.TrimSpace(string(authkeys.PublicKeyLine("ssh-ed25519", blob))))
+	base := []byte("other-key\n")
+	got := ensureKeyLinePresent(base, blob, line)
+	want := "other-key\n" + string(line) + "\n"
+	if string(got) != want {
+		t.Fatalf("ensureKeyLinePresent=%q want %q", got, want)
 	}
-	if got := string(mergeAuthorized([]byte("a"), nil)); got != "a" {
-		t.Fatalf("second+nil: %q", got)
+	again := ensureKeyLinePresent(got, blob, line)
+	if !bytes.Equal(again, got) {
+		t.Fatalf("ensureKeyLinePresent duplicated an existing key: %q", again)
 	}
-	if got := string(mergeAuthorized([]byte("a"), []byte("b\n"))); got != "a\nb\n" {
-		t.Fatalf("missing newline: %q", got)
-	}
-	if got := string(mergeAuthorized([]byte("a\n"), []byte("b"))); got != "a\nb" {
-		t.Fatalf("already newline: %q", got)
+	missingNL := []byte("no-newline")
+	got = ensureKeyLinePresent(missingNL, blob, line)
+	if string(got) != "no-newline\n"+string(line)+"\n" {
+		t.Fatalf("missing newline not handled: %q", got)
 	}
 }
 

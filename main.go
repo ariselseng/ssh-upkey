@@ -12,7 +12,7 @@ import (
 	"github.com/ariselseng/ssh-upkey/internal/app"
 )
 
-const version = "1.0.0"
+const version = "1.0.1"
 
 func usage(fs *flag.FlagSet) {
 	out := fs.Output()

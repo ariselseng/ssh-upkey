@@ -7,24 +7,9 @@ import (
 	"fmt"
 	"os"
 	"strings"
-)
 
-// mergeAuthorized returns a file containing both inputs so that a rollback can
-// safely switch local config while either the old or the new key still works.
-func mergeAuthorized(first, second []byte) []byte {
-	if len(first) == 0 {
-		return append([]byte(nil), second...)
-	}
-	out := append([]byte(nil), first...)
-	if len(second) == 0 {
-		return out
-	}
-	if out[len(out)-1] != '\n' {
-		out = append(out, '\n')
-	}
-	out = append(out, second...)
-	return out
-}
+	"github.com/ariselseng/ssh-upkey/internal/authkeys"
+)
 
 func validBackupName(name string) bool {
 	if !strings.HasPrefix(name, "authorized_keys.upkey-") || !strings.HasSuffix(name, ".bak") {
@@ -39,31 +24,140 @@ func validBackupName(name string) bool {
 	return true
 }
 
-// rollbackTarget picks the pending attempt when present (latest backup, also
-// after a crash) and otherwise the last committed upgrade.
-func rollbackTarget(st stateData, host string) (backupName string, prevBlock []byte, err error) {
-	hs, ok := st.Hosts[host]
-	if !ok {
-		return "", nil, errors.New("no backup registered for this host")
-	}
-	backupName = hs.LastBackup
-	prevBlock = hs.PrevConfigBlock
-	if hs.Pending != nil {
-		backupName = hs.Pending.Backup
-		prevBlock = hs.Pending.PrevConfigBlock
-	}
-	if backupName == "" {
-		return "", nil, errors.New("no backup registered for this host")
-	}
-	if !validBackupName(backupName) {
-		return "", nil, errors.New("invalid backup name in the state file")
-	}
-	return backupName, prevBlock, nil
+type rollbackInfo struct {
+	backupName string
+	prevBlock  []byte
+	oldLine    []byte
+	newBlob    []byte
 }
 
-// rollbackTxn restores one host's previous authorized_keys and config block.
-// Remote changes are staged so both keys work until the local config has been
-// switched and the old key has been verified.
+// selectRollbackTarget picks the pending attempt when present (latest backup,
+// also after a crash) and otherwise the last committed upgrade.
+func selectRollbackTarget(st stateData, host string) (rollbackInfo, error) {
+	hs, ok := st.Hosts[host]
+	if !ok {
+		return rollbackInfo{}, errors.New("no backup registered for this host")
+	}
+	info := rollbackInfo{
+		backupName: hs.LastBackup,
+		prevBlock:  hs.PrevConfigBlock,
+		oldLine:    hs.OldLine,
+		newBlob:    hs.NewBlob,
+	}
+	if hs.Pending != nil {
+		info.backupName = hs.Pending.Backup
+		info.prevBlock = hs.Pending.PrevConfigBlock
+		info.oldLine = hs.Pending.OldLine
+		info.newBlob = hs.Pending.NewBlob
+	}
+	if info.backupName == "" {
+		return rollbackInfo{}, errors.New("no backup registered for this host")
+	}
+	if !validBackupName(info.backupName) {
+		return rollbackInfo{}, errors.New("invalid backup name in the state file")
+	}
+	return info, nil
+}
+
+// ensureKeyLinePresent adds line only when blob is not already present. It
+// preserves all other lines in data.
+func ensureKeyLinePresent(data, blob, line []byte) []byte {
+	f := authkeys.Parse(data)
+	if len(f.FindBlob(blob)) > 0 {
+		return append([]byte(nil), data...)
+	}
+	f.AppendLine(line)
+	return f.Bytes()
+}
+
+// computeRollbackData returns currentData with the post-upgrade key line
+// swapped back to the previous key line, preserving every other change made to
+// authorized_keys since the upgrade.
+func computeRollbackData(currentData, oldLine, oldBlob, newBlob []byte, backupHasNew bool) ([]byte, error) {
+	f := authkeys.Parse(currentData)
+	oldPresent := len(f.FindBlob(oldBlob)) > 0
+	if backupHasNew {
+		// The "new" key already existed before the upgrade. Rollback only
+		// needs to restore the old line; keep the pre-existing new key and all
+		// other current lines.
+		if oldPresent {
+			return f.Bytes(), nil
+		}
+		f.AppendLine(oldLine)
+		return f.Bytes(), nil
+	}
+	newEntries := f.FindBlob(newBlob)
+	switch len(newEntries) {
+	case 0:
+		if oldPresent {
+			return f.Bytes(), nil
+		}
+		f.AppendLine(oldLine)
+		return f.Bytes(), nil
+	case 1:
+		if oldPresent {
+			// A previous partial rollback already staged the old key. Just
+			// remove the new key line so no duplicate old key remains.
+			idx := newEntries[0].LineIndex
+			f.Lines = append(f.Lines[:idx], f.Lines[idx+1:]...)
+		} else {
+			idx := newEntries[0].LineIndex
+			f.Lines[idx].Content = append([]byte(nil), oldLine...)
+		}
+		return f.Bytes(), nil
+	default:
+		return nil, fmt.Errorf("the new key appears on %d lines in authorized_keys; cannot roll back safely", len(newEntries))
+	}
+}
+
+func backupFingerprints(backupData []byte) map[string]bool {
+	out := map[string]bool{}
+	for _, e := range authkeys.Parse(backupData).ParseEntries() {
+		out[authkeys.Fingerprint(e.Blob)] = true
+	}
+	return out
+}
+
+// deriveRollbackMeta reconstructs old/new key metadata for state written by an
+// older ssh-upkey version. It only succeeds when the difference is
+// unambiguous; otherwise it refuses rather than overwriting the whole file.
+func deriveRollbackMeta(backupData, currentData []byte) (oldLine, newBlob []byte, err error) {
+	bf := authkeys.Parse(backupData)
+	cf := authkeys.Parse(currentData)
+	bEntries := bf.ParseEntries()
+	cEntries := cf.ParseEntries()
+	curBlobs := map[string]bool{}
+	for _, e := range cEntries {
+		curBlobs[string(e.Blob)] = true
+	}
+	backupBlobs := map[string]bool{}
+	for _, e := range bEntries {
+		backupBlobs[string(e.Blob)] = true
+	}
+	var missingOld []authkeys.Entry
+	for _, e := range bEntries {
+		if !curBlobs[string(e.Blob)] {
+			missingOld = append(missingOld, e)
+		}
+	}
+	var extraNew []authkeys.Entry
+	for _, e := range cEntries {
+		if !backupBlobs[string(e.Blob)] {
+			extraNew = append(extraNew, e)
+		}
+	}
+	if len(missingOld) == 1 && len(extraNew) <= 1 {
+		oldLine = append([]byte(nil), bf.Lines[missingOld[0].LineIndex].Content...)
+		if len(extraNew) == 1 {
+			newBlob = append([]byte(nil), extraNew[0].Blob...)
+		}
+		return oldLine, newBlob, nil
+	}
+	return nil, nil, errors.New("state lacks rollback key metadata and the backup/current difference is ambiguous; refusing to overwrite authorized_keys")
+}
+
+// rollbackTxn restores one host's previous authorized_keys line and config
+// block while preserving unrelated authorized_keys changes.
 type rollbackTxn struct {
 	a              *App
 	ctx            context.Context
@@ -75,6 +169,8 @@ type rollbackTxn struct {
 	backupName     string
 	backupData     []byte
 	prevBlock      []byte
+	oldLine        []byte
+	newBlob        []byte
 	cfgSnap        snapshot
 }
 
@@ -83,7 +179,7 @@ func (a *App) rollbackHost(ctx context.Context, p paths, host string, opts Optio
 	if err != nil {
 		return err
 	}
-	backupName, prevBlock, err := rollbackTarget(st, host)
+	info, err := selectRollbackTarget(st, host)
 	if err != nil {
 		return err
 	}
@@ -98,7 +194,7 @@ func (a *App) rollbackHost(ctx context.Context, p paths, host string, opts Optio
 		return skipf("%s", err.Error())
 	}
 	authorizedPath := remoteHome + "/.ssh/authorized_keys"
-	backupData, err := remote.ReadFile(ctx, remoteHome+"/.ssh/"+backupName)
+	backupData, err := remote.ReadFile(ctx, remoteHome+"/.ssh/"+info.backupName)
 	if errors.Is(err, os.ErrNotExist) {
 		return errors.New("backup file does not exist on the server")
 	}
@@ -107,56 +203,94 @@ func (a *App) rollbackHost(ctx context.Context, p paths, host string, opts Optio
 	}
 	if opts.DryRun {
 		a.out("%s: would restore backup %s (%d bytes) (dry-run)",
-			sanitize(host), sanitize(backupName), len(backupData))
+			sanitize(host), sanitize(info.backupName), len(backupData))
 		return nil
 	}
 	t := &rollbackTxn{
 		a: a, ctx: ctx, p: p, host: host, st: st,
 		remote: remote, authorizedPath: authorizedPath,
-		backupName: backupName, backupData: backupData, prevBlock: prevBlock,
+		backupName: info.backupName, backupData: backupData,
+		prevBlock: info.prevBlock, oldLine: info.oldLine, newBlob: info.newBlob,
 	}
 	return t.run()
 }
 
 func (t *rollbackTxn) run() error {
-	if err := t.stageBothKeys(); err != nil {
+	backupFPs := backupFingerprints(t.backupData)
+	if len(backupFPs) == 0 {
+		return errors.New("backup contains no keys; refusing rollback")
+	}
+	currentData, err := t.remote.ReadFile(t.ctx, t.authorizedPath)
+	if errors.Is(err, os.ErrNotExist) {
+		currentData = nil
+	} else if err != nil {
+		return fmt.Errorf("could not read current authorized_keys: %w", err)
+	}
+	if len(t.oldLine) == 0 || len(t.newBlob) == 0 {
+		oldLine, newBlob, derr := deriveRollbackMeta(t.backupData, currentData)
+		if derr != nil {
+			return derr
+		}
+		if len(t.oldLine) == 0 {
+			t.oldLine = oldLine
+		}
+		if len(t.newBlob) == 0 {
+			t.newBlob = newBlob
+		}
+	}
+	oldEntry, ok := authkeys.ParseLine(t.oldLine)
+	if !ok {
+		return errors.New("rollback metadata contains an invalid old authorized_keys line")
+	}
+	backupHasNew := len(authkeys.Parse(t.backupData).FindBlob(t.newBlob)) > 0
+	finalData, err := computeRollbackData(currentData, t.oldLine, oldEntry.Blob, t.newBlob, backupHasNew)
+	if err != nil {
 		return err
+	}
+	// Stage current+old so the active config always matches a key present on
+	// the server during the transition.
+	stagedData := ensureKeyLinePresent(currentData, oldEntry.Blob, t.oldLine)
+
+	if err := t.writeAndVerify(t.ctx, stagedData, !bytes.Equal(stagedData, currentData)); err != nil {
+		return fmt.Errorf("could not stage both keys in authorized_keys: %w", err)
 	}
 	if err := t.switchLocalConfig(); err != nil {
 		return err
 	}
-	if err := t.writeExactBackup(); err != nil {
+	if err := t.writeAndVerify(t.ctx, finalData, true); err != nil {
+		// Keep a working key/config pair: restore the current config while the
+		// staged old+new file is still on the server (or was left untouched by
+		// the failed atomic write).
+		if rerr := restoreSnapshot(t.cfgSnap); rerr != nil {
+			return fmt.Errorf("writing rollback authorized_keys failed (%v) and restoring current config also failed (%v)", err, rerr)
+		}
+		return fmt.Errorf("writing rollback authorized_keys failed (%w); restored current config and kept both keys staged", err)
+	}
+	if err := t.verifyFinal(backupFPs, stagedData); err != nil {
 		return err
 	}
 	return t.commitStateAndReport()
 }
 
-// stageBothKeys writes current+backup keys remotely. If any later local step
-// fails, the currently active key is therefore still present on the server.
-func (t *rollbackTxn) stageBothKeys() error {
-	current, err := t.remote.ReadFile(t.ctx, t.authorizedPath)
-	if errors.Is(err, os.ErrNotExist) {
-		current = nil
-	} else if err != nil {
-		return fmt.Errorf("could not read current authorized_keys: %w", err)
+func (t *rollbackTxn) writeAndVerify(ctx context.Context, data []byte, write bool) error {
+	if write {
+		if err := t.remote.AtomicWrite(ctx, t.authorizedPath, data); err != nil {
+			return err
+		}
 	}
-	merged := mergeAuthorized(t.backupData, current)
-	if bytes.Equal(merged, current) {
-		return nil
+	back, err := t.remote.ReadFile(ctx, t.authorizedPath)
+	if err != nil {
+		return err
 	}
-	if err := t.remote.AtomicWrite(t.ctx, t.authorizedPath, merged); err != nil {
-		return fmt.Errorf("could not stage both keys in authorized_keys: %w", err)
-	}
-	back, err := t.remote.ReadFile(t.ctx, t.authorizedPath)
-	if err != nil || !bytes.Equal(back, merged) {
-		return errors.New("authorized_keys did not match after staging")
+	if !bytes.Equal(back, data) {
+		return errors.New("authorized_keys does not match after writing")
 	}
 	return nil
 }
 
-// switchLocalConfig patches ~/.ssh/config (backing it up first) and checks
-// that ordinary ssh works with the previous key. On failure the old config is
-// restored; both keys are still staged on the server.
+// switchLocalConfig rolls back ~/.ssh/config. The post-write test in
+// verifyFinal checks that ordinary ssh actually authenticates with a key that
+// exists in the backup.
 func (t *rollbackTxn) switchLocalConfig() error {
 	snap, err := takeSnapshot(t.p.config)
 	if err != nil {
@@ -166,32 +300,47 @@ func (t *rollbackTxn) switchLocalConfig() error {
 	if err := rollbackLocalConfigBlock(t.p, t.host, t.prevBlock); err != nil {
 		return fmt.Errorf("could not roll back local config (%v); both keys are temporarily in authorized_keys, so the current key still works", err)
 	}
-	if res := t.a.normalTest(t.ctx, t.host); !res.OK {
-		if rerr := restoreSnapshot(t.cfgSnap); rerr != nil {
-			return fmt.Errorf("test after config rollback failed (%s); local restore also failed (%v)", res.Detail, rerr)
-		}
-		return fmt.Errorf("test after config rollback failed (%s); config restored and both keys remain in authorized_keys", res.Detail)
-	}
 	return nil
 }
 
-// writeExactBackup removes any extra keys again and verifies the exact backup.
-// If it fails, the previous config and old key still work from the staged union.
-func (t *rollbackTxn) writeExactBackup() error {
-	if err := t.remote.AtomicWrite(t.ctx, t.authorizedPath, t.backupData); err != nil {
-		return fmt.Errorf("config was rolled back and the old key works, but authorized_keys could not be written back exactly: %w", err)
+func rollbackTestReason(res normalTestResult, backupFPs map[string]bool) string {
+	if !res.OK {
+		return res.Detail
 	}
-	back, err := t.remote.ReadFile(t.ctx, t.authorizedPath)
-	if err != nil || !bytes.Equal(back, t.backupData) {
-		return errors.New("config was rolled back and the old key works, but authorized_keys does not exactly match the backup")
+	return "regular ssh used key " + sanitize(res.Fingerprint) + " which is not in the backup"
+}
+
+// verifyFinal tests again after the exact rollback target has been written. On
+// failure it restores the staged both-keys file and the current (new) config.
+func (t *rollbackTxn) verifyFinal(backupFPs map[string]bool, stagedData []byte) error {
+	res := t.a.normalTest(t.ctx, t.host)
+	if res.OK && backupFPs[res.Fingerprint] {
+		return nil
 	}
-	return nil
+	reason := rollbackTestReason(res, backupFPs)
+	rctx, cancel := cleanupContext(t.ctx)
+	defer cancel()
+	remErr := t.writeAndVerify(rctx, stagedData, true)
+	locErr := restoreSnapshot(t.cfgSnap)
+	if remErr != nil || locErr != nil {
+		parts := []string{}
+		if remErr != nil {
+			parts = append(parts, "restoring staged keys failed: "+sanitize(remErr.Error()))
+		}
+		if locErr != nil {
+			parts = append(parts, "restoring current config failed: "+sanitize(locErr.Error()))
+		}
+		return fmt.Errorf("final rollback test failed (%s); %s", reason, strings.Join(parts, "; "))
+	}
+	return fmt.Errorf("final rollback test failed (%s); restored current config and both staged keys", reason)
 }
 
 func (t *rollbackTxn) commitStateAndReport() error {
 	t.st.Hosts[t.host] = hostState{
 		LastBackup:      t.backupName,
 		PrevConfigBlock: append([]byte(nil), t.prevBlock...),
+		OldLine:         append([]byte(nil), t.oldLine...),
+		NewBlob:         append([]byte(nil), t.newBlob...),
 	}
 	if err := saveState(t.p, t.st); err != nil {
 		t.a.errOut("%s: warning: could not update state: %s", sanitize(t.host), sanitize(err.Error()))
