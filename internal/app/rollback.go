@@ -206,6 +206,19 @@ func (a *App) rollbackHost(ctx context.Context, p paths, host string, opts Optio
 			sanitize(host), sanitize(info.backupName), len(backupData))
 		return nil
 	}
+	if !opts.Yes {
+		fmt.Fprintf(a.Err, "%s: restore backup %s\n  server: %s\n  config: %s\n",
+			sanitize(host), sanitize(info.backupName),
+			sanitize(authorizedPath), sanitize(p.config))
+		ok, cerr := a.askConfirm(ctx)
+		if cerr != nil {
+			return cerr
+		}
+		if !ok {
+			a.out("Cancelled.")
+			return nil
+		}
+	}
 	t := &rollbackTxn{
 		a: a, ctx: ctx, p: p, host: host, st: st,
 		remote: remote, authorizedPath: authorizedPath,

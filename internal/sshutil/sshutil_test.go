@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-const sampleLog = `debug3: kex_ext_info_client_parse: server-sig-algs=<ssh-ed25519,ssh-mldsa44-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256>
+const sampleLog = `debug1: kex: algorithm: mlkem768x25519-sha256
+debug3: kex_ext_info_client_parse: server-sig-algs=<ssh-ed25519,ssh-mldsa44-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256>
 debug1: Authentications that can continue: publickey
 debug1: Offering public key: /home/user/.ssh/id_ed25519 ED25519 SHA256:YVe2h1fakefirst
 debug1: Server accepts key: /home/user/.ssh/id_ed25519 ED25519 SHA256:YVe2h1fakefirst
@@ -31,6 +32,15 @@ func TestParseDebugLog(t *testing.T) {
 	}
 	if info.Ident != "(null)" || info.KeyType != "ED25519" {
 		t.Fatalf("ident=%q type=%q", info.Ident, info.KeyType)
+	}
+	if info.KexAlg != "mlkem768x25519-sha256" {
+		t.Fatalf("kex alg=%q", info.KexAlg)
+	}
+	if got := ParseDebugLog([]byte("debug1: kex: algorithm: curve25519-sha256\r\n")).KexAlg; got != "curve25519-sha256" {
+		t.Fatalf("curve kex alg=%q", got)
+	}
+	if got := ParseDebugLog([]byte("debug1: kex: algorithm: bad\x1b[31m\n")).KexAlg; got != "" {
+		t.Fatalf("invalid kex alg accepted: %q", got)
 	}
 	noExt := ParseDebugLog([]byte("debug1: Server accepts key: /k RSA SHA256:xyz\nAuthenticated to h using \"publickey\".\ndebug3: sign_and_send_pubkey: signing using rsa-sha2-512 SHA256:xyz\n"))
 	if noExt.HasSigAlgs || noExt.Fingerprint != "SHA256:xyz" || noExt.SigningAlg != "rsa-sha2-512" {

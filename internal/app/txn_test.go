@@ -380,12 +380,20 @@ func (fx *txnFixture) directFnDefault(args []string) Result {
 }
 
 func (fx *txnFixture) run(opts Options) int {
-	fx.out.Reset()
-	fx.errb.Reset()
-	return fx.app.Run(context.Background(), opts)
+	opts.Yes = true
+	return fx.runPrompt(opts)
 }
 
 func (fx *txnFixture) runCtx(ctx context.Context, opts Options) int {
+	opts.Yes = true
+	return fx.runPromptCtx(ctx, opts)
+}
+
+func (fx *txnFixture) runPrompt(opts Options) int {
+	return fx.runPromptCtx(context.Background(), opts)
+}
+
+func (fx *txnFixture) runPromptCtx(ctx context.Context, opts Options) int {
 	fx.out.Reset()
 	fx.errb.Reset()
 	return fx.app.Run(ctx, opts)
@@ -1007,5 +1015,116 @@ func TestProposedKeyPathAvoidsExistingIncompatibleKeys(t *testing.T) {
 	writeKey("id_rsa", "ssh-ed25519", 4)
 	if got := proposedKeyPath(home, filepath.Join(sshDir, "id_ecdsa"), "ecdsa-sha2-nistp384", rsa); got != filepath.Join(sshDir, "id_rsa_4096") {
 		t.Fatalf("RSA collision proposal=%q", got)
+	}
+}
+
+func TestNonPQKexWarning(t *testing.T) {
+	fx := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx.remote.info.KexAlg = "curve25519-sha256"
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx.run(Options{Host: "h"}); code != 0 {
+		t.Fatalf("run code=%d err=%q", code, fx.errb.String())
+	}
+	errOut := fx.errb.String()
+	if !strings.Contains(errOut, "not post-quantum") || !strings.Contains(errOut, "curve25519-sha256") || !strings.Contains(errOut, "sshpq") {
+		t.Fatalf("missing PQ kex warning: %q", errOut)
+	}
+	if got := strings.TrimSpace(fx.out.String()); got != "h: ed25519 -> ecdsa-p384" {
+		t.Fatalf("warning leaked into stdout: %q", got)
+	}
+
+	fx2 := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx2.remote.info.KexAlg = "mlkem768x25519-sha256"
+	fx2.ex.normalFn = func([]string) Result { return fx2.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx2.run(Options{Host: "h"}); code != 0 {
+		t.Fatalf("PQ run code=%d err=%q", code, fx2.errb.String())
+	}
+	if strings.Contains(fx2.errb.String(), "not post-quantum") {
+		t.Fatalf("unexpected warning for PQ kex: %q", fx2.errb.String())
+	}
+	if !isPostQuantumKex("sntrup761x25519-sha512@openssh.com") || isPostQuantumKex("curve25519-sha256") {
+		t.Fatal("isPostQuantumKex classification wrong")
+	}
+}
+
+func TestChangeConfirmationAcceptAndCancel(t *testing.T) {
+	fx := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx.app.In = strings.NewReader("\nn\n")
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx.runPrompt(Options{Host: "h"}); code != 0 {
+		t.Fatalf("declined run code=%d want 0; err=%q", code, fx.errb.String())
+	}
+	if !strings.Contains(fx.out.String(), "Cancelled.") {
+		t.Fatalf("decline output=%q", fx.out.String())
+	}
+	for _, want := range []string{"h: ed25519 -> ecdsa-p384", "new key:", "server:", "old key:", "Proceed? [y/N]"} {
+		if !strings.Contains(fx.errb.String(), want) {
+			t.Fatalf("summary missing %q: %q", want, fx.errb.String())
+		}
+	}
+	if !bytes.Equal(fx.origAuth, fx.remote.files[fx.authPath]) {
+		t.Fatal("declined upgrade changed authorized_keys")
+	}
+	fx.assertConfigBase()
+	if fx.remote.backups != 0 {
+		t.Fatal("declined upgrade created a remote backup")
+	}
+
+	fx.app.In = strings.NewReader("\ny\n")
+	if code := fx.runPrompt(Options{Host: "h"}); code != 0 {
+		t.Fatalf("accepted run code=%d err=%q", code, fx.errb.String())
+	}
+	if got := strings.TrimSpace(fx.out.String()); got != "h: ed25519 -> ecdsa-p384" {
+		t.Fatalf("accepted output=%q", got)
+	}
+	if bytes.Contains(fx.remote.files[fx.authPath], fx.oldPubLine) {
+		t.Fatal("accepted upgrade left old key")
+	}
+}
+
+func TestConfigChangedDuringUpgradeRefused(t *testing.T) {
+	fx := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	origDirect := fx.ex.directFn
+	fx.ex.directFn = func(args []string) Result {
+		data := append([]byte(nil), fx.file(fx.p.config)...)
+		data = append(data, []byte("# changed externally\n")...)
+		if err := os.WriteFile(fx.p.config, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return origDirect(args)
+	}
+	if code := fx.run(Options{Host: "h"}); code != 1 {
+		t.Fatalf("run code=%d want 1; out=%q err=%q", code, fx.out.String(), fx.errb.String())
+	}
+	if !strings.Contains(fx.errb.String(), "changed while preparing") {
+		t.Fatalf("error does not mention changed config: %q", fx.errb.String())
+	}
+	if !bytes.Equal(fx.origAuth, fx.remote.files[fx.authPath]) {
+		t.Fatalf("remote authorized_keys not restored after refused config write:\n%s", fx.remote.files[fx.authPath])
+	}
+	cfg := string(fx.file(fx.p.config))
+	if !strings.Contains(cfg, "# changed externally") || strings.Contains(cfg, "# ssh-upkey:begin") {
+		t.Fatalf("local config was overwritten or managed block left behind:\n%s", cfg)
+	}
+}
+
+func TestRollbackConfirmationCancel(t *testing.T) {
+	fx := newTxnFixture(t, "ecdsa-sha2-nistp384")
+	fx.ex.normalFn = func([]string) Result { return fx.normalOK("ecdsa-sha2-nistp384") }
+	if code := fx.run(Options{Host: "h"}); code != 0 {
+		t.Fatalf("upgrade code=%d err=%q", code, fx.errb.String())
+	}
+	upgradedAuth := append([]byte(nil), fx.remote.files[fx.authPath]...)
+	upgradedConfig := append([]byte(nil), fx.file(fx.p.config)...)
+	fx.app.In = strings.NewReader("n\n")
+	if code := fx.runPrompt(Options{Host: "h", Rollback: true}); code != 0 {
+		t.Fatalf("declined rollback code=%d want 0; err=%q", code, fx.errb.String())
+	}
+	if !strings.Contains(fx.out.String(), "Cancelled.") || !strings.Contains(fx.errb.String(), "restore backup") {
+		t.Fatalf("rollback cancel output=%q err=%q", fx.out.String(), fx.errb.String())
+	}
+	if !bytes.Equal(upgradedAuth, fx.remote.files[fx.authPath]) || !bytes.Equal(upgradedConfig, fx.file(fx.p.config)) {
+		t.Fatal("declined rollback changed remote or config")
 	}
 }

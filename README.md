@@ -2,12 +2,13 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ariselseng/ssh-upkey/ci.yml?branch=main&label=CI)](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml?query=branch%3Amain)
 
-**upgrade your SSH keys to the strongest type each server supports — PQ first**
+**Replaces your SSH login keys with the strongest type each server supports: post-quantum where possible, P-384 where not.**
 
-`ssh-upkey` upgrades your SSH key on a server to the strongest level supported
-by both the client and the server, preferring post-quantum keys first. It is not
-an advisory or reporting tool: it performs the upgrade and keeps at least one
-working key available throughout the process.
+`ssh-upkey` replaces your SSH login key on a server with the strongest level
+supported by both the client and the server, preferring post-quantum keys first
+and falling back to P-384 or RSA 4096 where needed. It is not an advisory or
+reporting tool: it performs the replacement and keeps at least one working key
+available throughout the process.
 
 ```text
 $ ssh-upkey server.example
@@ -75,6 +76,7 @@ ssh-upkey --rollback [--dry-run] <host>
 --keep-old   do not remove the old key from the server
 --all        all concrete hosts in ~/.ssh/config (including Include)
 --rollback   restore the latest backup for a host
+--yes        do not ask for confirmation before changing keys
 --version    show version
 --help       show help
 ```
@@ -83,6 +85,7 @@ Examples:
 
 ```sh
 ssh-upkey server.example          # upgrade one host
+ssh-upkey --yes server.example    # skip the change confirmation
 ssh-upkey --dry-run server.example
 ssh-upkey --keep-old server.example
 ssh-upkey --all                   # show hosts, warn once, ask once
@@ -96,8 +99,13 @@ A successful upgrade prints one line:
 server.example: ed25519 -> mldsa44-ed25519
 ```
 
+Before a single-host upgrade or rollback changes anything, it prints a short
+summary (old and new key type, new key path, server and config paths) and asks
+`Proceed? [y/N]`. `--yes` skips that confirmation for scripts.
+
 `--all` prints the host list, warns once that other machines using the same old
-key will lose access when it is removed, and asks for confirmation once. Hosts
+key will lose access when it is removed, and asks for confirmation once. It
+prints the per-host summary before each change without asking again. Hosts
 without a shell (such as GitHub), unknown host keys, and ambiguous cases are
 skipped with a short message. On a real failure `--all` continues with the next
 host and exits with code 1.
@@ -116,9 +124,12 @@ or a skipped single host; `2` for invalid flags or arguments.
    lightweight keepalive session prevents that timeout from expiring while the
    user is answering a prompt. If `ssh-upkey` is killed with `kill -9`, the
    keepalive session closes with it and the master exits after 60 seconds.
-2. Reads `server-sig-algs`, the accepted key fingerprint, and the signing
-   algorithm from `ssh -vvv`. If `server-sig-algs` is missing, levels are tried
-   in order.
+2. Reads `server-sig-algs`, the accepted key fingerprint, the signing
+   algorithm, and the negotiated key exchange from `ssh -vvv`. If
+   `server-sig-algs` is missing, levels are tried in order. If the key exchange
+   does not use `mlkem` or `sntrup`, it prints a warning pointing to
+   [sshpq](https://github.com/preslaviliev93/sshpq), because this tool upgrades
+   login keys, not transport encryption.
 3. Chooses the best common level from local support, the effective `ssh -G`
    policy, and the server's list. The key path is proposed interactively and
    can be edited before anything is created or changed:
@@ -135,10 +146,12 @@ or a skipped single host; `2` for invalid flags or arguments.
      collision-friendly name is proposed instead: `id_ecdsa_p384` when
      `id_ecdsa` holds a P-256 key, or `id_rsa_4096` when `id_rsa` holds a
      different RSA key. Further collisions get a numeric suffix (`_2`, ...).
-   Press Enter to accept the proposal or type another path. The same derived
-   key is reused for hosts whose accepted key comes from the same original
-   path. If a key is missing, `ssh-keygen` runs interactively and asks for a
-   passphrase. Existing local keys are never overwritten or deleted.
+   Press Enter to accept the proposal or type another path. Before creating a
+   key or changing anything, the tool prints the change summary and asks for
+   confirmation unless `--yes` is given. The same derived key is reused for
+   hosts whose accepted key comes from the same original path. If a key is
+   missing, `ssh-keygen` runs interactively and asks for a passphrase. Existing
+   local keys are never overwritten or deleted.
 4. Backs up the remote `~/.ssh/authorized_keys` and appends the new key using
    the old line's raw options (`from=`, `command=`, quoting, etc.).
 5. Tests in a completely new connection with `ControlPath=none`,
@@ -224,6 +237,10 @@ a `Host` or `Match` block is conditional and is not used to collect hosts for
   `--dry-run` takes no lock and writes nothing locally or remotely.
 - Cleanup after an error, Ctrl-C, or SIGHUP uses a fresh timeout context and
   the ControlMaster lifeline, not the canceled request context.
+- If `~/.ssh/config` changes while an upgrade is being prepared, the tool
+  refuses to overwrite it and rolls back the remote change. If the remote
+  `authorized_keys` no longer matches the original snapshot when the backup is
+  verified, it refuses to modify it.
 - Once the old key has been removed, local config is never rolled back to a key
   that is absent from the server. If remote restore fails, the new config and
   the new key stay active, and the backup is committed as `pending` so
@@ -234,9 +251,10 @@ a `Host` or `Match` block is conditional and is not used to collect hosts for
 ## Rollback
 
 `ssh-upkey --rollback <host>` restores the latest backup and the previous config
-block, then tests with regular `ssh`. `--rollback` cannot be combined with
-`--all` or `--keep-old` and requires a working connection with the current
-configuration.
+block, then tests with regular `ssh`. It prints a summary and asks for
+confirmation first unless `--yes` or `--dry-run` is used. `--rollback` cannot be
+combined with `--all` or `--keep-old` and requires a working connection with
+the current configuration.
 
 Rollback changes only the managed key line: it removes the new key line and
 restores the old line with its original options, leaving every other line
@@ -360,10 +378,19 @@ Ed25519 and `rsa-sha2-512`. `test/docker/run-e2e.sh` covers, among other things:
   cleaning up the detached master after `kill -9`
 - that every `~/.ssh/config` patch backs up the config first and preserves the
   user's config
+- change summaries and confirmation for upgrade and rollback, refusing to
+  overwrite a config file that changed mid-run, and the non-PQ key-exchange
+  warning
 - a two-step upgrade, the 10.6 client level cap, missing `server-sig-algs`, and
   an emulated older client without `-Q PubkeyAcceptedAlgorithms`
 - remote `authorized_keys` symlinks and permissions, and remote scripts under
   `dash` and BusyBox ash with BusyBox applets
+
+## Related
+
+ssh-upkey upgrades your *login keys*. To make sure the *key
+exchange* is post-quantum too, see
+[sshpq](https://github.com/preslaviliev93/sshpq).
 
 ## License
 

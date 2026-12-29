@@ -345,3 +345,30 @@ func TestRunValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyConfigBlockRefusesChangedFile(t *testing.T) {
+	home := t.TempDir()
+	p, _ := newPaths(home)
+	if err := os.MkdirAll(p.sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orig := []byte("Host foo\n  User bar\n")
+	if err := os.WriteFile(p.config, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := takeSnapshot(p.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := append(append([]byte(nil), orig...), []byte("# external edit\n")...)
+	if err := os.WriteFile(p.config, changed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = applyConfigBlock(p, snap, "foo", "/home/x/.ssh/id_ecdsa")
+	if err == nil || !strings.Contains(err.Error(), "changed while preparing") {
+		t.Fatalf("applyConfigBlock error=%v", err)
+	}
+	if got, _ := os.ReadFile(p.config); !bytes.Equal(got, changed) {
+		t.Fatalf("changed config was overwritten: %q", got)
+	}
+}

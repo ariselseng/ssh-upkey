@@ -26,8 +26,11 @@ type Options struct {
 	DryRun   bool
 	KeepOld  bool
 	Rollback bool
+	Yes      bool
 	Host     string
 }
+
+var errCancelled = errors.New("cancelled")
 
 // App holds dependencies for one invocation.
 type App struct {
@@ -171,7 +174,7 @@ func (a *App) Run(ctx context.Context, opts Options) int {
 		if !opts.KeepOld && !opts.DryRun {
 			a.out("Warning: other machines using the same old key will lose access when it is removed.")
 		}
-		if !opts.DryRun {
+		if !opts.DryRun && !opts.Yes {
 			ok, cerr := a.confirm(ctx, "Continue with all hosts? [y/N] ")
 			if cerr != nil {
 				a.errOut("ssh-upkey: %s", sanitize(cerr.Error()))
@@ -229,7 +232,7 @@ func (a *App) Run(ctx context.Context, opts Options) int {
 	} else {
 		herr = a.processHost(ctx, p, opts.Host, opts)
 	}
-	if herr != nil {
+	if herr != nil && !errors.Is(herr, errCancelled) {
 		a.reportHostError(opts.Host, herr)
 		return 1
 	}
@@ -246,11 +249,22 @@ func (a *App) reportHostError(host string, err error) {
 
 func (a *App) confirm(ctx context.Context, prompt string) (bool, error) {
 	fmt.Fprint(a.Out, prompt)
+	return a.readConfirmation(ctx)
+}
+
+func (a *App) askConfirm(ctx context.Context) (bool, error) {
+	fmt.Fprint(a.Err, "Proceed? [y/N] ")
+	return a.readConfirmation(ctx)
+}
+
+func (a *App) readConfirmation(ctx context.Context) (bool, error) {
 	line, ok, err := readInputLineCtx(ctx, a.In)
 	if err != nil {
+		fmt.Fprintln(a.Err)
 		return false, err
 	}
 	if !ok {
+		fmt.Fprintln(a.Err)
 		return false, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {
@@ -386,6 +400,19 @@ func resolveCurrentKey(ctx context.Context, ex Executor, home string, view sshut
 		return found, nil
 	}
 	return keyInfo{}, fmt.Errorf("could not find the key with fingerprint %s in ssh-agent or IdentityFile", sanitize(want))
+}
+
+func isPostQuantumKex(alg string) bool {
+	a := strings.ToLower(alg)
+	return strings.Contains(a, "mlkem") || strings.Contains(a, "sntrup")
+}
+
+func (a *App) warnNonPQKex(host string, info sshutil.ServerInfo) {
+	if info.KexAlg == "" || isPostQuantumKex(info.KexAlg) {
+		return
+	}
+	a.errOut("%s: warning: key exchange uses %s (not post-quantum); ssh-upkey changes login keys only. See https://github.com/preslaviliev93/sshpq for post-quantum key exchange.",
+		sanitize(host), sanitize(info.KexAlg))
 }
 
 func isCertificateType(kt string) bool {

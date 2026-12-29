@@ -139,6 +139,23 @@ func takeSnapshot(path string) (snapshot, error) {
 	return s, nil
 }
 
+func snapshotsEqual(a, b snapshot) bool {
+	return a.exists == b.exists && a.dangling == b.dangling && bytes.Equal(a.data, b.data)
+}
+
+// verifySnapshotUnchanged refuses to write if path no longer matches the
+// snapshot that was read earlier.
+func verifySnapshotUnchanged(path string, want snapshot) error {
+	cur, err := takeSnapshot(path)
+	if err != nil {
+		return err
+	}
+	if !snapshotsEqual(cur, want) {
+		return fmt.Errorf("%s changed while preparing the change; refusing to overwrite it", path)
+	}
+	return nil
+}
+
 func restoreSnapshot(s snapshot) error {
 	if s.dangling {
 		// Remove only the target created through the dangling symlink so the
@@ -221,12 +238,18 @@ func applyConfigBlock(p paths, s snapshot, host, identityPath string) error {
 	if s.exists && bytes.Equal(out, data) {
 		return nil
 	}
+	if err := verifySnapshotUnchanged(p.config, s); err != nil {
+		return err
+	}
 	if s.exists {
 		if _, err := backupConfig(p, s.data); err != nil {
 			return fmt.Errorf("could not back up ssh-config: %w", err)
 		}
 	}
 	if err := ensureDir(p.sshDir); err != nil {
+		return err
+	}
+	if err := verifySnapshotUnchanged(p.config, s); err != nil {
 		return err
 	}
 	return fsutil.WriteFileAtomic(p.config, out, 0o600)
@@ -276,12 +299,18 @@ func rollbackLocalConfigBlock(p paths, host string, prev []byte) error {
 	if !snap.exists && len(out) == 0 {
 		return nil
 	}
+	if err := verifySnapshotUnchanged(p.config, snap); err != nil {
+		return err
+	}
 	if snap.exists {
 		if _, err := backupConfig(p, snap.data); err != nil {
 			return fmt.Errorf("could not back up ssh-config: %w", err)
 		}
 	}
 	if err := ensureDir(p.sshDir); err != nil {
+		return err
+	}
+	if err := verifySnapshotUnchanged(p.config, snap); err != nil {
 		return err
 	}
 	return fsutil.WriteFileAtomic(p.config, out, 0o600)

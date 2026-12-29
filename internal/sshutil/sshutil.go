@@ -16,6 +16,7 @@ type ServerInfo struct {
 	Ident          string // identity filename from the log (diagnostic only)
 	Fingerprint    string // normalized SHA256:... of the accepted key
 	SigningAlg     string // signature algorithm actually used
+	KexAlg         string // negotiated key exchange algorithm
 	acceptedCount  int
 	lastAcceptedFP string
 	lastAccType    string
@@ -37,6 +38,12 @@ func ParseDebugLog(data []byte) ServerInfo {
 			// Older or alternative formatting: "server-sig-algs: a,b,c".
 			info.SigAlgs = splitAlgs(v)
 			info.HasSigAlgs = true
+		}
+
+		if v, ok := markerValue(line, "kex: algorithm:", ""); ok {
+			if fields := strings.Fields(v); len(fields) > 0 && validAlgToken(fields[0]) {
+				info.KexAlg = fields[0]
+			}
 		}
 
 		if i := strings.Index(line, "Server accepts key:"); i >= 0 {
@@ -109,23 +116,25 @@ func markerValue(line, prefix, close string) (string, bool) {
 	return strings.TrimSpace(rest), true
 }
 
+func validAlgToken(p string) bool {
+	if p == "" {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] <= 0x20 || p[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func splitAlgs(v string) []string {
 	var out []string
 	for _, p := range strings.Split(v, ",") {
 		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
 		// Algorithm names are printable ASCII tokens. Reject control
 		// characters or junk that a hostile server could put in EXT_INFO.
-		valid := true
-		for i := 0; i < len(p); i++ {
-			if p[i] <= 0x20 || p[i] >= 0x7f {
-				valid = false
-				break
-			}
-		}
-		if valid {
+		if validAlgToken(p) {
 			out = append(out, p)
 		}
 	}

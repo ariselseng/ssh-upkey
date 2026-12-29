@@ -12,7 +12,7 @@ import (
 	"github.com/ariselseng/ssh-upkey/internal/app"
 )
 
-const version = "1.0.2"
+const version = "1.1.0"
 
 func usage(fs *flag.FlagSet) {
 	out := fs.Output()
@@ -28,6 +28,7 @@ func usage(fs *flag.FlagSet) {
 	fmt.Fprintln(out, "  --keep-old   do not remove the old key from the server")
 	fmt.Fprintln(out, "  --all        all concrete hosts in ~/.ssh/config (including Include)")
 	fmt.Fprintln(out, "  --rollback   restore the latest backup for a host")
+	fmt.Fprintln(out, "  --yes        do not ask for confirmation before changing keys")
 	fmt.Fprintln(out, "  --version    show version")
 }
 
@@ -40,6 +41,7 @@ func main() {
 	fs.BoolVar(&opts.KeepOld, "keep-old", false, "")
 	fs.BoolVar(&opts.All, "all", false, "")
 	fs.BoolVar(&opts.Rollback, "rollback", false, "")
+	fs.BoolVar(&opts.Yes, "yes", false, "")
 	fs.BoolVar(&showVersion, "version", false, "")
 	fs.Usage = func() { usage(fs) }
 	if err := fs.Parse(os.Args[1:]); err != nil {

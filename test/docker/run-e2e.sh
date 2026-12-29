@@ -123,7 +123,7 @@ as_local() { runuser -u local -- env HOME=/home/local PATH="$CLIENT_PATH" "$@"; 
 # In the non-TTY container ssh-keygen reads the passphrase from stdin. Feed
 # blank lines so new keys get an empty passphrase without hanging.
 blanks() { local i; for i in $(seq 1 80); do printf '\n'; done; }
-tool() { blanks | as_local "$BIN" "$@"; }
+tool() { blanks | as_local "$BIN" --yes "$@"; }
 tool_all_yes() { { printf 'y\n'; blanks; } | as_local "$BIN" "$@"; }
 local_ssh() { as_local ssh "$@"; }
 local_keygen() { as_local ssh-keygen "$@"; }
@@ -302,7 +302,7 @@ test_all() {
   # Declining confirmation -> no change.
   reset_all
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/before.no.$n"; done
-  out=$(printf 'n\n' | tool --all); rc=$?
+  out=$(printf 'n\n' | as_local "$BIN" --all); rc=$?
   assert_eq "$rc" "0" "--all no exit code"
   assert_contains "$out" "Cancelled" "--all cancel message"
   for n in 1 2 3 4 5 6; do
@@ -427,7 +427,7 @@ Host h-106
 EOF
   chown local:local /home/local/.ssh/config
   local out
-  out=$(as_local env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" "$BIN" h-106)
+  out=$(as_local env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" "$BIN" --yes h-106)
   assert_eq "$out" "h-106: ed25519 -> mldsa44-ed25519" "agent-only output"
   auth_has_pub_n 3 /home/local/.ssh/id_mldsa44_ed25519.pub || fail "agent-only new key missing"
   local_ssh_agent() { as_local env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" ssh "$@"; }
@@ -595,6 +595,11 @@ if [ "$is_helper" = 1 ] && [ -n "${UPKEY_FAIL_HELPER_NTH:-}" ]; then
     exit 255
   fi
 fi
+if [ "$is_direct" = 1 ] && [ "${UPKEY_MUTATE_CONFIG_ON_DIRECT:-0}" = 1 ]; then
+  if ! grep -q '# external-change' /home/local/.ssh/config 2>/dev/null; then
+    printf '\n# external-change\n' >> /home/local/.ssh/config
+  fi
+fi
 if [ "${UPKEY_STRIP_SIGALGS:-0}" = 1 ]; then
   is_master=0
   for a in "$@"; do [ "$a" = "-M" ] && is_master=1; done
@@ -641,7 +646,7 @@ test_encrypted_agent_key() {
   local out rc
   # ssh-keygen reads passphrase twice, then ssh-add once (no TTY in container).
   set +e
-  out=$(printf '\nsecret\nsecret\nsecret\n' | runuser -u local -- env HOME=/home/local PATH="$CLIENT_PATH" SSH_AUTH_SOCK="$sock" "$BIN" h-102 2>/tmp/enc.err)
+  out=$(printf '\nsecret\nsecret\nsecret\n' | runuser -u local -- env HOME=/home/local PATH="$CLIENT_PATH" SSH_AUTH_SOCK="$sock" "$BIN" --yes h-102 2>/tmp/enc.err)
   rc=$?; set -e
   [ "$rc" = 0 ] || { cat /tmp/enc.err >&2; fail "encrypted 10.2 upgrade failed"; }
   assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "encrypted output"
@@ -658,7 +663,7 @@ test_failures() {
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
   local out rc
-  set +e; out=$(tool_wrap UPKEY_FAIL_KEYGEN=1 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_KEYGEN=1 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "keygen failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "keygen failure changed remote"
   assert_config_is_base "keygen failure"
@@ -667,7 +672,7 @@ test_failures() {
   # 2. Backup creation fails (helper call 3) -> old key works, nothing changed.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=3 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=3 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "backup failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "backup failure changed remote"
   assert_config_is_base "failure case"
@@ -676,7 +681,7 @@ test_failures() {
   # 3. Backup verification read fails (helper call 4) -> old key works.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=4 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=4 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "backup verify failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "backup verify failure changed remote"
   assert_config_is_base "failure case"
@@ -685,7 +690,7 @@ test_failures() {
   # 4. Adding the new key fails (helper call 5) -> rollback, old key works.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=5 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=5 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "add failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "add failure changed remote"
   assert_config_is_base "failure case"
@@ -694,7 +699,7 @@ test_failures() {
   # 5. Direct test fails on the only level (10.2) -> new key removed, old works.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_DIRECT_TIMES=99 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_DIRECT_TIMES=99 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "direct failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "direct failure left new key behind"
   assert_config_is_base "failure case"
@@ -703,7 +708,7 @@ test_failures() {
   # 6. Direct test fails once on 10.7 -> falls back to mldsa44, old removed.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_DIRECT_TIMES=1 "$BIN" h-107 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_DIRECT_TIMES=1 "$BIN" --yes h-107 2>&1); rc=$?; set -e
   assert_eq "$rc" "0" "direct fallback exit code"
   assert_contains "$out" "h-107: ed25519 -> mldsa44-ed25519" "direct fallback output"
   auth_has_pub_n 4 /home/local/.ssh/id_mldsa44_ed25519.pub || fail "fallback key not on remote"
@@ -716,7 +721,7 @@ test_failures() {
   # 7. First normal ssh test fails -> config and remote rolled back, old works.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_NORMAL_NTH=1 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_NORMAL_NTH=1 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "normal test failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "normal test failure left remote changed"
   assert_config_is_base "failure case"
@@ -725,7 +730,7 @@ test_failures() {
   # 8. Test after old-key removal fails -> backup restored via ControlMaster.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_NORMAL_NTH=2 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_NORMAL_NTH=2 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "final test failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "final test failure did not restore backup"
   assert_config_is_base "failure case"
@@ -734,7 +739,7 @@ test_failures() {
   # 9. Removing old key fails (helper call 7) -> rollback, old works.
   reset_all; reset_wrap
   for n in 1 2 3 4 5 6; do cp "/home/remote$n/.ssh/authorized_keys" "/test/f.orig.$n"; done
-  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=7 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_HELPER_NTH=7 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "removal failure should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "removal failure left remote changed"
   assert_config_is_base "failure case"
@@ -744,7 +749,7 @@ test_failures() {
   # the new key (which is on the server), and --rollback must still work later.
   reset_all; reset_wrap
   cp /home/remote2/.ssh/authorized_keys /test/f.orig.2
-  set +e; out=$(tool_wrap UPKEY_FAIL_NORMAL_NTH=2 UPKEY_FAIL_HELPER_NTH=9 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_NORMAL_NTH=2 UPKEY_FAIL_HELPER_NTH=9 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "final test + remote restore failure should exit non-zero"
   config_has_managed_key "/home/local/.ssh/id_ecdsa" || fail "H1: local config was reverted despite failed remote restore"
   auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub || fail "H1: new key missing on remote"
@@ -760,7 +765,7 @@ test_failures() {
   # and the master lifeline, restoring old key and config.
   reset_all; reset_wrap
   cp /home/remote2/.ssh/authorized_keys /test/f.orig.2
-  set +e; out=$(tool_wrap UPKEY_INTERRUPT_NORMAL_NTH=2 "$BIN" h-102 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_INTERRUPT_NORMAL_NTH=2 "$BIN" --yes h-102 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "interrupted final test should exit non-zero"
   cmp -s /test/f.orig.2 /home/remote2/.ssh/authorized_keys || fail "interrupt: backup was not restored after Ctrl-C"
   assert_config_is_base "interrupted final test"
@@ -770,9 +775,9 @@ test_failures() {
   # rollback target (pending state must be cleared on clean abort).
   reset_all; reset_wrap
   cp /home/remote4/.ssh/authorized_keys /test/m4.original
-  out=$(blanks | as_local env PATH="/opt/ssh/10.6p1/bin:$CLIENT_PATH" "$BIN" h-107)
+  out=$(blanks | as_local env PATH="/opt/ssh/10.6p1/bin:$CLIENT_PATH" "$BIN" --yes h-107)
   assert_eq "$out" "h-107: ed25519 -> mldsa44-ed25519" "M4 first upgrade output"
-  set +e; out=$(tool_wrap UPKEY_FAIL_DIRECT_TIMES=99 "$BIN" h-107 2>&1); rc=$?; set -e
+  set +e; out=$(tool_wrap UPKEY_FAIL_DIRECT_TIMES=99 "$BIN" --yes h-107 2>&1); rc=$?; set -e
   [ "$rc" != 0 ] || fail "M4 failed second upgrade should exit non-zero"
   auth_has_pub_n 4 /home/local/.ssh/id_mldsa44_ed25519.pub || fail "M4 first upgrade state was not restored"
   out=$(tool --rollback h-107)
@@ -819,7 +824,7 @@ test_client_cap_and_missing_algs() {
   reset_all
   local out
   # A 10.6 client cannot generate or use mldsa87-p384; best common is mldsa44.
-  out=$(blanks | as_local env PATH="/opt/ssh/10.6p1/bin:$CLIENT_PATH" "$BIN" h-107)
+  out=$(blanks | as_local env PATH="/opt/ssh/10.6p1/bin:$CLIENT_PATH" "$BIN" --yes h-107)
   assert_eq "$out" "h-107: ed25519 -> mldsa44-ed25519" "10.6 client cap output"
   auth_has_pub_n 4 /home/local/.ssh/id_mldsa44_ed25519.pub || fail "10.6 cap key missing"
   auth_has_pub_n 4 /home/local/.ssh/id_mldsa87_p384.pub && fail "10.6 client used unsupported mldsa87"
@@ -828,7 +833,7 @@ test_client_cap_and_missing_algs() {
   # Without server-sig-algs the tool must probe levels in order. On 10.2 the
   # two PQ levels fail their direct tests and P-384 is chosen.
   reset_all; reset_wrap
-  out=$(tool_wrap UPKEY_STRIP_SIGALGS=1 "$BIN" h-102 2>/tmp/missing.err)
+  out=$(tool_wrap UPKEY_STRIP_SIGALGS=1 "$BIN" --yes h-102 2>/tmp/missing.err)
   assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "missing server-sig-algs output"
   auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub || fail "missing-algs fallback key missing"
   auth_has_old_n 2 && fail "missing-algs left old key"
@@ -839,7 +844,7 @@ test_upgrade_two_steps_and_rollback() {
   log "second run after server upgrade goes up one level; rollback restores previous level"
   reset_all
   local out
-  out=$(blanks | as_local env PATH="/opt/ssh/10.6p1/bin:$CLIENT_PATH" "$BIN" h-107)
+  out=$(blanks | as_local env PATH="/opt/ssh/10.6p1/bin:$CLIENT_PATH" "$BIN" --yes h-107)
   assert_eq "$out" "h-107: ed25519 -> mldsa44-ed25519" "first step output"
   out=$(tool h-107)
   assert_eq "$out" "h-107: mldsa44-ed25519 -> mldsa87-p384" "second step output"
@@ -924,7 +929,7 @@ test_editable_key_path() {
   chown local:local /home/local/.ssh/keys.d
   local custom=/home/local/.ssh/keys.d/edited-p384
   local out
-  out=$({ printf '%s\n' "$custom"; blanks; } | as_local "$BIN" h-102)
+  out=$({ printf '%s\n' "$custom"; blanks; } | as_local "$BIN" --yes h-102)
   assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "edited path output"
   assert_file "$custom"
   assert_file "$custom.pub"
@@ -1077,7 +1082,7 @@ test_ctrl_c_process_group() {
   uid=$(id -u local); gid=$(id -g local)
   set +e
   out=$(blanks | UPKEY_INTERRUPT_GROUP_NTH=2 setsid setpriv --reuid="$uid" --regid="$gid" --init-groups \
-    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" "$BIN" h-102 2>&1)
+    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" "$BIN" --yes h-102 2>&1)
   rc=$?; set -e
   [ "$rc" != 0 ] || fail "process-group interrupt should fail the run"
   cmp -s /test/groupint.orig /home/remote2/.ssh/authorized_keys || fail "process-group Ctrl-C: backup was not restored"
@@ -1093,7 +1098,7 @@ test_sighup_process_group() {
   uid=$(id -u local); gid=$(id -g local)
   set +e
   out=$(blanks | UPKEY_HUP_GROUP_NTH=2 setsid setpriv --reuid="$uid" --regid="$gid" --init-groups \
-    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" "$BIN" h-102 2>&1)
+    env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" "$BIN" --yes h-102 2>&1)
   rc=$?; set -e
   [ "$rc" != 0 ] || fail "SIGHUP should fail the run"
   cmp -s /test/hup.orig /home/remote2/.ssh/authorized_keys || fail "SIGHUP: backup was not restored"
@@ -1119,7 +1124,7 @@ test_control_persist_prompt() {
   uid=$(id -u local); gid=$(id -g local)
   setpriv --reuid="$uid" --regid="$gid" --init-groups \
     env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" UPKEY_CONTROL_PERSIST_SECS=2 \
-    "$BIN" h-102 <&9 >"$out" 2>&1 &
+    "$BIN" --yes h-102 <&9 >"$out" 2>&1 &
   local pid=$! i
   for i in $(seq 1 100); do
     grep -q 'Key path for' "$out" 2>/dev/null && break
@@ -1151,7 +1156,7 @@ test_control_persist_kill9() {
   uid=$(id -u local); gid=$(id -g local)
   setpriv --reuid="$uid" --regid="$gid" --init-groups \
     env HOME=/home/local PATH="/test/wrappers:$CLIENT_PATH" UPKEY_CONTROL_PERSIST_SECS=2 \
-    "$BIN" h-102 <&9 >"$out" 2>&1 &
+    "$BIN" --yes h-102 <&9 >"$out" 2>&1 &
   local pid=$! i
   for i in $(seq 1 100); do
     grep -q 'Key path for' "$out" 2>/dev/null && break
@@ -1179,6 +1184,78 @@ test_control_persist_kill9() {
   local_ssh h-102 true || fail "old key broken after kill -9 cleanup"
 }
 
+test_change_confirmation_and_summary() {
+  log "shows a short change summary and asks before changing anything"
+  reset_all
+  cp /home/remote2/.ssh/authorized_keys /test/confirm.orig
+  local out rc
+  set +e
+  out=$(printf '\nn\n' | as_local "$BIN" h-102 2>/tmp/confirm.decline.err)
+  rc=$?
+  set -e
+  assert_eq "$rc" "0" "declined confirmation exit code"
+  assert_contains "$out" "Cancelled." "declined confirmation output"
+  assert_contains "$(cat /tmp/confirm.decline.err)" "h-102: ed25519 -> ecdsa-p384" "confirmation summary"
+  assert_contains "$(cat /tmp/confirm.decline.err)" "Proceed? [y/N]" "confirmation prompt"
+  cmp -s /test/confirm.orig /home/remote2/.ssh/authorized_keys || fail "declined confirmation changed remote"
+  assert_config_is_base "declined confirmation"
+  assert_no_file /home/local/.ssh/id_ecdsa
+  out=$({ printf '\ny\n'; blanks; } | as_local "$BIN" h-102 2>/tmp/confirm.accept.err)
+  assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "accepted confirmation output"
+  assert_contains "$(cat /tmp/confirm.accept.err)" "Proceed? [y/N]" "accepted confirmation prompt"
+  auth_has_pub_n 2 /home/local/.ssh/id_ecdsa.pub || fail "accepted confirmation key missing"
+  config_has_managed_key "/home/local/.ssh/id_ecdsa" || fail "accepted confirmation config missing"
+  cp /home/remote2/.ssh/authorized_keys /test/confirm.upgraded
+  cp /home/local/.ssh/config /test/confirm.upgraded.config
+  out=$(printf 'n\n' | as_local "$BIN" --rollback h-102 2>/tmp/confirm.rollback.err)
+  assert_contains "$out" "Cancelled." "declined rollback output"
+  assert_contains "$(cat /tmp/confirm.rollback.err)" "restore backup" "rollback summary"
+  cmp -s /test/confirm.upgraded /home/remote2/.ssh/authorized_keys || fail "declined rollback changed remote"
+  cmp -s /test/confirm.upgraded.config /home/local/.ssh/config || fail "declined rollback changed config"
+  out=$(printf 'y\n' | as_local "$BIN" --rollback h-102)
+  assert_contains "$out" "restored backup" "accepted rollback output"
+  assert_config_is_base "accepted rollback"
+  local_ssh h-102 true || fail "rollback after confirmation failed"
+}
+
+test_kex_warning() {
+  log "warns when key exchange is not post-quantum"
+  reset_all
+  cat >> /home/local/.ssh/config <<'EOF'
+Host h-102
+  KexAlgorithms curve25519-sha256
+EOF
+  chown local:local /home/local/.ssh/config
+  local out err
+  out=$(tool h-102 2>/tmp/kex.err)
+  assert_eq "$out" "h-102: ed25519 -> ecdsa-p384" "kex warning upgrade output"
+  err=$(cat /tmp/kex.err)
+  assert_contains "$err" "not post-quantum" "non-PQ kex warning"
+  assert_contains "$err" "sshpq" "non-PQ kex sshpq link"
+  assert_contains "$err" "curve25519-sha256" "non-PQ kex algorithm"
+  local_ssh h-102 true || fail "upgrade with non-PQ kex failed"
+  reset_all
+  out=$(tool h-107 2>/tmp/kex.pq.err)
+  assert_eq "$out" "h-107: ed25519 -> mldsa87-p384" "PQ server upgrade output"
+  assert_not_contains "$(cat /tmp/kex.pq.err)" "not post-quantum" "unexpected warning on PQ kex"
+}
+
+test_config_changed_refused() {
+  log "refuses to write ssh-config if it changed while preparing"
+  reset_all; reset_wrap
+  cp /home/remote2/.ssh/authorized_keys /test/cfgchange.orig
+  local out rc
+  set +e
+  out=$(tool_wrap UPKEY_MUTATE_CONFIG_ON_DIRECT=1 "$BIN" --yes h-102 2>&1); rc=$?
+  set -e
+  [ "$rc" != 0 ] || fail "changed config should abort upgrade"
+  assert_contains "$out" "changed while preparing" "changed config error"
+  cmp -s /test/cfgchange.orig /home/remote2/.ssh/authorized_keys || fail "changed config refusal did not roll back remote"
+  grep -qF '# external-change' /home/local/.ssh/config || fail "changed config was overwritten"
+  config_has_no_blocks || fail "managed block written despite changed config"
+  local_ssh h-102 true || fail "old key broken after refused config write"
+}
+
 test_rsa_level() {
   log "RSA 4096 with rsa-sha2-512"
   reset_all
@@ -1200,7 +1277,7 @@ test_old_client_fallback() {
   log "legacy client fallback without -Q PubkeyAcceptedAlgorithms / pubkeyacceptedkeytypes"
   reset_all; reset_wrap
   local out
-  out=$(tool_wrap UPKEY_EMULATE_OLD_QUERY=1 "$BIN" h-107)
+  out=$(tool_wrap UPKEY_EMULATE_OLD_QUERY=1 "$BIN" --yes h-107)
   assert_eq "$out" "h-107: ed25519 -> ecdsa-p384" "legacy client fallback output"
   auth_has_pub_n 4 /home/local/.ssh/id_ecdsa.pub || fail "legacy fallback key missing"
   auth_has_old_n 4 && fail "legacy fallback left old key"
@@ -1235,6 +1312,9 @@ test_ctrl_c_process_group
 test_sighup_process_group
 test_control_persist_prompt
 test_control_persist_kill9
+test_change_confirmation_and_summary
+test_kex_warning
+test_config_changed_refused
 test_editable_key_path
 test_original_key_pattern
 log "ALL E2E TESTS PASSED"

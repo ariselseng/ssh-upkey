@@ -86,6 +86,7 @@ func (a *App) processHost(ctx context.Context, p paths, host string, opts Option
 	if err := t.analyzeCurrentKey(); err != nil {
 		return err
 	}
+	a.warnNonPQKex(host, t.remote.Info())
 	if opts.DryRun {
 		a.printDryRun(host, t.curDisplay, t.candidates, t.remote.Info())
 		return nil
@@ -327,7 +328,7 @@ func (t *upgradeTxn) ensureBackup(newBlob []byte) error {
 		return fmt.Errorf("could not read back backup: %w", err)
 	}
 	if !bytes.Equal(back, t.origData) {
-		return errors.New("backup does not match authorized_keys (file changed?)")
+		return errors.New("authorized_keys changed while preparing the upgrade; refusing to modify it")
 	}
 	hs := t.st.Hosts[t.host]
 	hs.Pending = &pendingState{
@@ -395,6 +396,23 @@ func (t *upgradeTxn) tryCandidate(target level.Target) (*selectedKey, error) {
 	keyPath, perr := t.a.promptKeyPath(t.ctx, target, proposed)
 	if perr != nil {
 		return nil, perr
+	}
+	oldAction := "removed from authorized_keys"
+	if t.opts.KeepOld {
+		oldAction = "kept (--keep-old)"
+	}
+	fmt.Fprintf(t.a.Err, "%s: %s -> %s\n  new key: %s\n  server: %s\n  old key: %s\n",
+		sanitize(t.host), sanitize(t.curDisplay), sanitize(target.Display),
+		sanitize(keyPath), sanitize(t.authorizedPath), oldAction)
+	if !t.opts.All && !t.opts.Yes {
+		ok, cerr := t.a.askConfirm(t.ctx)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if !ok {
+			t.a.out("Cancelled.")
+			return nil, errCancelled
+		}
 	}
 	ki, err := ensureManagedKey(t.ctx, t.a.Ex, keyPath, target)
 	if err != nil {
@@ -489,6 +507,12 @@ func (t *upgradeTxn) addNewAuthorizedKey(candData []byte) error {
 // Step 6: back up and patch ~/.ssh/config, then verify with ordinary ssh that
 // the new key and target signature algorithm are really used.
 func (t *upgradeTxn) patchConfigAndVerify(sel *selectedKey) error {
+	if err := verifySnapshotUnchanged(t.p.config, t.cfgSnap); err != nil {
+		if rb := t.rollbackAll(); rb != nil {
+			return fmt.Errorf("%v; rollback failed: %v", err, rb)
+		}
+		return fmt.Errorf("%w; remote changes rolled back", err)
+	}
 	var err error
 	t.cfgSnap, t.prevBlock, err = setConfigBlock(t.p, t.host, sel.key.path)
 	if err != nil {
