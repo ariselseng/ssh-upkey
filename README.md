@@ -1,6 +1,6 @@
 # ssh-upkey
 
-[![CI](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/ariselseng/ssh-upkey/ci.yml?branch=main&label=CI)](https://github.com/ariselseng/ssh-upkey/actions/workflows/ci.yml?query=branch%3Amain)
 
 **upgrade your SSH keys to the strongest type each server supports — PQ first**
 
